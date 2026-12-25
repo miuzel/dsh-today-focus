@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Today workspace focus",
+    "description": "Collapses all workspace groups by default, shows only workspaces active today (plus the current session's workspace) with a one-click Today/All switch, auto-pins today's active sessions with native Pin, and releases yesterday's auto-pins across days without touching manual pins. Typing in sidebar search searches all sessions."
+  }
+}

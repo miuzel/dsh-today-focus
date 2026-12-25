@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+*.tgz.sha256
+tmp/
+coverage/
+*.log
+.DS_Store

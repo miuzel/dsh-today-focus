@@ -1,0 +1,69 @@
+{
+  "name": "dsh-today-focus",
+  "version": "0.1.2",
+  "description": "Today-focused workspace sidebar for DeepSeek Harness: collapsed-by-default groups, today's active workspaces with one-click Today/All toggle, and ownership-safe native auto-pin for today's sessions.",
+  "license": "MIT",
+  "author": "miuzel",
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "README.md",
+    "README.zh.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs/preview.png"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miuzel/dsh-today-focus.git"
+  },
+  "homepage": "https://github.com/miuzel/dsh-today-focus#readme",
+  "bugs": {
+    "url": "https://github.com/miuzel/dsh-today-focus/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workspace",
+    "sidebar",
+    "pin",
+    "productivity"
+  ],
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "check": "node --check client.js && node --check index.js && node --test test/*.test.mjs",
+    "test": "node --test test/*.test.mjs",
+    "prepack": "node scripts/build-client.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  }
+}
