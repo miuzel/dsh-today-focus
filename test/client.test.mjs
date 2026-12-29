@@ -3,21 +3,28 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createClientModule } from '../src/client-body.js';
 import * as core from '../src/core.js';
+import { createArchiveGuard } from '../src/archive-guard.js';
 
 /**
  * Minimal deterministic hook runtime sufficient to exercise our HOC and TodayBar
  * components (useSyncExternalStore, useEffect, useMemo, useCallback, createElement).
  */
 function createMiniReact() {
-  let hooks = [];
-  let index = 0;
-  let pendingEffects = [];
+  const componentIds = new WeakMap();
+  let nextCompId = 1;
+  let hookStores = new Map(); // path -> hooks[]
+  const frameStack = []; // { path, hooks, index, effects }
   let dirty = false;
 
   function depsChanged(prev, next) {
     if (!prev || !next) return true;
     if (prev.length !== next.length) throw new Error('hook deps length changed');
     return next.some((v, i) => !Object.is(v, prev[i]));
+  }
+
+  function currentFrame() {
+    if (frameStack.length === 0) throw new Error('React hook called outside mini component render');
+    return frameStack[frameStack.length - 1];
   }
 
   const React = {
@@ -29,7 +36,9 @@ function createMiniReact() {
     },
     Fragment: Symbol('Fragment'),
     useMemo(factory, deps) {
-      const i = index++;
+      const frame = currentFrame();
+      const i = frame.index++;
+      const hooks = frame.hooks;
       if (!hooks[i] || depsChanged(hooks[i].deps, deps)) {
         hooks[i] = { deps, value: factory() };
       }
@@ -39,14 +48,29 @@ function createMiniReact() {
       return React.useMemo(() => fn, deps);
     },
     useRef(initial) {
-      const i = index++;
-      if (!hooks[i]) hooks[i] = { current: initial };
-      return hooks[i];
+      const frame = currentFrame();
+      const i = frame.index++;
+      if (!frame.hooks[i]) frame.hooks[i] = { current: initial };
+      return frame.hooks[i];
+    },
+    useState(initial) {
+      const frame = currentFrame();
+      const i = frame.index++;
+      const hooks = frame.hooks;
+      if (!hooks[i]) hooks[i] = { value: typeof initial === 'function' ? initial() : initial };
+      const slot = hooks[i];
+      const setState = (v) => {
+        const next = typeof v === 'function' ? v(slot.value) : v;
+        if (!Object.is(next, slot.value)) { slot.value = next; dirty = true; }
+      };
+      return [slot.value, setState];
     },
     useSyncExternalStore(subscribe, getSnapshot) {
-      const i = index++;
+      const frame = currentFrame();
+      const i = frame.index++;
+      const hooks = frame.hooks;
       const snap = getSnapshot();
-      if (!hooks[i]) hooks[i] = { value: snap, sub: null, cleanup: null, subscribe: null };
+      if (!hooks[i]) hooks[i] = { value: snap, cleanup: null, subscribe: null };
       const slot = hooks[i];
       if (slot.subscribe !== subscribe) {
         if (slot.cleanup) slot.cleanup();
@@ -56,52 +80,111 @@ function createMiniReact() {
       slot.value = snap;
       return snap;
     },
+    useLayoutEffect(fn, deps) {
+      return React.useEffect(fn, deps);
+    },
     useEffect(fn, deps) {
-      const i = index++;
+      const frame = currentFrame();
+      const i = frame.index++;
+      const hooks = frame.hooks;
       const prev = hooks[i];
       if (!prev || deps === undefined || depsChanged(prev.deps, deps)) {
         hooks[i] = { deps, cleanup: prev?.cleanup || null };
-        pendingEffects.push({ i, fn });
+        frame.effects.push({ slot: hooks[i], fn });
       }
     },
   };
 
-  return {
-    React,
-    mount(Component, props) {
-      let currentProps = props;
-      function renderPass() {
-      index = 0;
-      dirty = false;
-      pendingEffects = [];
-      const out = Component(currentProps);
-      for (const { i, fn } of pendingEffects) {
-        if (hooks[i].cleanup) hooks[i].cleanup();
-        hooks[i].cleanup = fn() || null;
-      }
-      return out;
+  function compIdOf(type) {
+    if (!componentIds.has(type)) componentIds.set(type, nextCompId++);
+    return componentIds.get(type);
+  }
+
+  function pathForChild(parentPath, node, index) {
+    const k = node?.props?.key !== undefined ? String(node.props.key) : 'i' + index;
+    return parentPath + '/' + k + '@' + (typeof node?.type === 'function' ? compIdOf(node.type) : 'el');
+  }
+
+  function invokeComponent(type, props, path) {
+    let hooks = hookStores.get(path);
+    if (!hooks) { hooks = []; hookStores.set(path, hooks); }
+    const frame = { path, hooks, index: 0, effects: [] };
+    frameStack.push(frame);
+    let out;
+    try {
+      out = type(props);
+    } finally {
+      frameStack.pop();
     }
-      function flushUntilStable(initialProps) {
-        currentProps = initialProps;
-        let passes = 0;
-        let tree;
-        do {
-          dirty = false;
-          tree = renderPass();
-          passes += 1;
-          if (passes > 25) throw new Error('Infinite render loop detected in hook runtime');
-        } while (dirty);
-        return tree;
-      }
-      return {
-        render(nextProps = currentProps) { return flushUntilStable(nextProps); },
-        unmount() {
+    frame.effectsAll = frame.effects;
+    pendingTreeEffects.push(...frame.effects);
+    return out;
+  }
+
+  let pendingTreeEffects = [];
+  let expandComponents = false;
+
+  function evalTree(node, path = 'root') {
+    if (node === null || node === undefined || typeof node === 'boolean' || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map((c, i) => evalTree(c, pathForChild(path, c, i)));
+    const type = node.type;
+    if (type === React.Fragment) {
+      return { type, props: { ...node.props, children: evalTree(node.props.children, path + '/frag') } };
+    }
+    if (expandComponents && typeof type === 'function') {
+      const childPath = pathForChild(path, node, 0);
+      const rendered = invokeComponent(type, node.props, childPath);
+      return evalTree(rendered, childPath + '/out');
+    }
+    return { type, props: { ...node.props, children: node.props?.children !== undefined ? evalTree(node.props.children, path + '/c') : node.props?.children } };
+  }
+
+  function flushEffects() {
+    const list = pendingTreeEffects;
+    pendingTreeEffects = [];
+    for (const item of list) {
+      const slot = item.slot;
+      if (slot.cleanup) slot.cleanup();
+      slot.cleanup = item.fn() || null;
+    }
+  }
+
+  function mount(Component, props, opts = {}) {
+    let currentProps = props;
+    expandComponents = Boolean(opts.expandComponents);
+    const rootPath = 'root@' + compIdOf(Component);
+    function renderPass() {
+      dirty = false;
+      pendingTreeEffects = [];
+      const out = invokeComponent(Component, currentProps, rootPath);
+      const evaluated = expandComponents ? evalTree(out, rootPath + '/out') : out;
+      flushEffects();
+      return evaluated;
+    }
+    function flushUntilStable(initialProps) {
+      currentProps = initialProps;
+      let passes = 0;
+      let tree;
+      do {
+        dirty = false;
+        tree = renderPass();
+        passes += 1;
+        if (passes > 25) throw new Error('Infinite render loop detected in hook runtime');
+      } while (dirty);
+      return tree;
+    }
+    return {
+      render(nextProps = currentProps) { return flushUntilStable(nextProps); },
+      unmount() {
+        for (const hooks of hookStores.values()) {
           for (const h of hooks) if (h && h.cleanup) { try { h.cleanup(); } catch {} }
-          hooks = [];
-        },
-      };
-    },
-  };
+        }
+        hookStores = new Map();
+      },
+    };
+  }
+
+  return { React, mount };
 }
 
 function makeObservable(initial) {
@@ -189,23 +272,57 @@ function makeEnv() {
   const slotEntries = [{ module: '@deepseek-ai/dsh-client-ui-workspace', component: rawBrowser, options: {} }];
   let rootProvideCount = 0;
   const registeredSlots = [];
+  const toastEntries = [];
+  const nativeArchiveAllCalls = [];
+  const archiveSessionCalls = [];
+  const nativeArchiveHandlers = {
+    archiveAll: async (workspaceId) => {
+      nativeArchiveAllCalls.push(workspaceId);
+      const ws = wsState.items.find(w => w.workspaceId === workspaceId);
+      const archSet = new Set(wsState.archivedSessionIds);
+      const added = (ws?.sessionIds || []).filter(id => !archSet.has(id));
+      wsState = {
+        ...wsState,
+        archivedSessionIds: [...wsState.archivedSessionIds, ...added],
+        pinnedSessionIds: wsState.pinnedSessionIds.filter(id => !added.includes(id)),
+      };
+      workspacesList.set(wsState);
+      return added;
+    },
+    archiveOne: async (id) => {
+      archiveSessionCalls.push(id);
+      if (!wsState.archivedSessionIds.includes(id)) {
+        wsState = {
+          ...wsState,
+          archivedSessionIds: [...wsState.archivedSessionIds, id],
+          pinnedSessionIds: wsState.pinnedSessionIds.filter(x => x !== id),
+        };
+        workspacesList.set(wsState);
+      }
+    },
+  };
 
   const effectCleanups = [];
   const ctx = {
     locale: {
       register: () => () => {},
-      bind: () => (key, params) => core && key.includes('Summary') ? (key.includes('today') ? `今日活跃 · ${params?.n}` : '全部工作区') : key,
+      bind: () => (key, params) => {
+        if (key === 'settings.summary') return `guard=${params?.guard};pin=${params?.pin}`;
+        return core && key.includes('Summary') ? (key.includes('today') ? `今日活跃 · ${params?.n}` : '全部工作区') : key;
+      },
       subscribe: () => () => {},
     },
     slots: {
-      entries: (key) => (key === 'sidebar.workspaces' ? slotEntries : []),
+      entries: (key) => (key === 'sidebar.workspaces' ? slotEntries : (key === 'workspace.toast' ? toastEntries : [])),
       subscribe: (key, fn) => { slotListeners.add(fn); return () => slotListeners.delete(fn); },
       provideRoot: () => { rootProvideCount += 1; return () => {}; },
       inject: (key, cb) => { const off = cb(); return off || (() => {}); },
-      register: (opts, comp) => { registeredSlots.push({ opts, comp }); return () => {}; },
+      register: (opts, comp) => { const rec = { opts, comp, disposed: false }; registeredSlots.push(rec); return () => { rec.disposed = true; }; },
     },
     workspaces: {
       list: workspacesList,
+      archiveAllSessions: async (workspaceId) => nativeArchiveHandlers.archiveAll(workspaceId),
+      archiveSession: async (id) => nativeArchiveHandlers.archiveOne(id),
       pinSession: async (id) => {
         pinCalls.push(id);
         if (!wsState.pinnedSessionIds.includes(id)) {
@@ -240,6 +357,11 @@ function makeEnv() {
     pinCalls,
     unpinCalls,
     registeredSlots,
+    toastEntries,
+    nativeArchiveAllCalls,
+    archiveSessionCalls,
+    nativeArchiveHandlers,
+    docListeners,
     getRootProvideCount: () => rootProvideCount,
     getViewPrefs: () => JSON.parse(store.get('dsh.today-focus.prefs.v1') || 'null'),
     getPinBookkeeping: () => JSON.parse(store.get('dsh.today-focus.autopin.v1') || 'null'),
@@ -513,6 +635,7 @@ test('built client.js registers ModuleLoader factory with package id and exposes
       load(def) {
         calls.push(def);
         const mod = def.factory((id) => {
+          if (id === 'react-dom') return { createPortal: (node) => node };
           assert.equal(id, 'react');
           return { createElement: () => null };
         });
@@ -636,3 +759,388 @@ test('client regressions: collapse toggle never sticks on hidden UNGROUPED, arch
     env.restoreGlobals();
   }
 });
+
+const ReactDOMStub = { createPortal: (node) => node };
+
+function makeGuardRuntime(mini) {
+  const renderFactorySlot = (name, props) => ({ type: 'factory-view', props: { factory: name, ...props } });
+  return {
+    mountOverlay(OverlayComp) {
+      const mnt = mini.mount(OverlayComp, { renderFactorySlot }, { expandComponents: true });
+      return {
+        render() {
+          const outerTree = mnt.render({ renderFactorySlot });
+          const dialog = findDialog(outerTree) ?? null;
+          return { outerTree, formTree: dialog };
+        },
+        unmount() { mnt.unmount(); },
+      };
+    },
+  };
+}
+
+function getByTestId(tree, id) {
+  return findElements(tree || [], n => n && typeof n === 'object' && n.props?.['data-testid'] === id)[0];
+}
+
+function findDialog(tree) {
+  return findElements(tree || [], n => n && n.props?.role === 'dialog')[0];
+}
+
+function findToastFactoryNode(tree) {
+  return findElements(tree || [], n => n?.type === 'factory-view' && n.props?.factory === 'workspace.toast.content')[0];
+}
+
+test('archive guard: intercepts native funnel, cancel settles with zero changes and zero toasts, dispose settles open prompts', async () => {
+  const env = makeEnv();
+  try {
+    env.setWsState({
+      ...env.getWsState(),
+      items: [{ workspaceId: 'w-arc', title: 'ArcDemo', path: '/p/arc', sessionIds: ['p1', 'p2', 'f1', 'f2', 'a1', 'already'], createdAt: '2026-01-01' }],
+      archivedSessionIds: ['already'],
+      pinnedSessionIds: ['p1', 'p2'],
+    });
+    const origArchiveAll = env.ctx.workspaces.archiveAllSessions;
+    const mini = createMiniReact();
+    const api = createClientModule(mini.React, core, ReactDOMStub, createArchiveGuard);
+    api.apply(env.ctx);
+    assert.notEqual(env.ctx.workspaces.archiveAllSessions, origArchiveAll, 'archiveAllSessions wrapped on service instance');
+
+    const reg = env.registeredSlots.find(r => r.opts.name === 'shell.overlay' && r.opts.id === 'today-focus.archive-guard');
+    assert.ok(reg, 'OverlayComponent registered into shell.overlay');
+    const rt = makeGuardRuntime(mini);
+    const view = rt.mountOverlay(reg.comp);
+
+    const p1 = env.ctx.workspaces.archiveAllSessions('w-arc');
+    assert.equal(env.nativeArchiveAllCalls.length, 0, 'underlying native archiveAllSessions not called while dialog pending');
+    let r = view.render();
+    assert.ok(findDialog(r.formTree), 'modal dialog rendered when pending');
+    getByTestId(r.formTree, 'dtf-archive-cancel').props.onClick();
+    const res1 = await p1;
+    assert.deepEqual(res1, [], 'cancel resolves with empty array (native-compatible)');
+    assert.equal(env.nativeArchiveAllCalls.length, 0);
+    assert.equal(env.archiveSessionCalls.length, 0);
+    r = view.render();
+    assert.equal(r.formTree, null, 'modal closed after cancel');
+    assert.equal(findToastFactoryNode(r.outerTree), undefined, 'no summary toast on cancel');
+    assert.deepEqual(env.getWsState().archivedSessionIds, ['already'], 'archive set untouched');
+
+    const pOpen = env.ctx.workspaces.archiveAllSessions('w-arc');
+    view.render();
+    env.disposeEffects();
+    assert.deepEqual(await pOpen, [], 'dispose settles pending archive promise cleanly');
+    assert.equal(env.ctx.workspaces.archiveAllSessions, origArchiveAll, 'service method restored on dispose');
+    assert.equal(reg.disposed, true, 'shell.overlay registration disposed on teardown');
+    view.unmount();
+  } finally {
+    env.restoreGlobals();
+  }
+});
+
+test('archive guard: keep-pinned branch archives only non-pinned, skips active sessions, preserves pins, emits one summary with Show archived action', async () => {
+  const env = makeEnv();
+  try {
+    env.setWsState({
+      ...env.getWsState(),
+      items: [{ workspaceId: 'w-arc', title: 'ArcDemo', path: '/p/arc', sessionIds: ['p1', 'p2', 'f1', 'f2', 'a1'], createdAt: '2026-01-01' }],
+      archivedSessionIds: [],
+      pinnedSessionIds: ['p1', 'p2'],
+    });
+    const userArchiveFilter = [];
+    const mini = createMiniReact();
+    const api = createClientModule(mini.React, core, ReactDOMStub, createArchiveGuard);
+    api.apply(env.ctx);
+    const Boundary = env.slotEntries[0].component;
+    const base = makeBrowserProps(env);
+    const HOC = Boundary(base).type;
+    const hocMounted = mini.mount(HOC, {
+      ...Boundary(base).props,
+      ...base,
+      actions: { ...base.actions, setArchivedFilter: (f) => userArchiveFilter.push(f), setGroupExpanded: () => {}, retainAccountKeys: () => {} },
+    });
+    hocMounted.render();
+
+    env.nativeArchiveHandlers.archiveOne = async (id) => {
+      env.archiveSessionCalls.push(id);
+      if (id === 'a1') throw Object.assign(new Error('session active'), { rpcError: { code: 'workspace/session-active' } });
+      const ws = env.getWsState();
+      env.setWsState({
+        ...ws,
+        archivedSessionIds: [...ws.archivedSessionIds, id],
+        pinnedSessionIds: ws.pinnedSessionIds.filter(x => x !== id),
+      });
+    };
+
+    const reg = env.registeredSlots.find(r => r.opts.name === 'shell.overlay');
+    const rt = makeGuardRuntime(mini);
+    const view = rt.mountOverlay(reg.comp);
+
+    const p = env.ctx.workspaces.archiveAllSessions('w-arc');
+    let r = view.render();
+    getByTestId(r.formTree, 'dtf-archive-keep-pinned').props.onClick();
+    const archivedResult = await p;
+    await new Promise(r => setTimeout(r, 0));
+    r = view.render();
+
+    assert.deepEqual(archivedResult, ['f1', 'f2'], 'promise resolves with only successfully archived non-pinned ids');
+    assert.deepEqual(env.archiveSessionCalls, ['f1', 'f2', 'a1'], 'archiveSession called ONLY on non-pinned ids');
+    assert.equal(env.nativeArchiveAllCalls.length, 0, 'bulk native archiveAllSessions never invoked on keep-pinned branch');
+    assert.deepEqual(env.getWsState().pinnedSessionIds, ['p1', 'p2'], 'all pinned sessions and their pins untouched');
+    assert.equal(r.formTree, null, 'modal closed after branch completion');
+
+    const toastNode = findToastFactoryNode(r.outerTree);
+    assert.ok(toastNode, 'summary toast rendered via workspace.toast.content factory');
+    assert.ok(Array.isArray(toastNode.props.actions) && toastNode.props.actions.length === 1, 'Show archived action button present on toast');
+    toastNode.props.actions[0].onClick();
+    assert.deepEqual(userArchiveFilter, ['show'], 'Show archived action switches archive filter to show');
+    r = view.render();
+    assert.equal(findToastFactoryNode(r.outerTree), undefined, 'toast cleared after action click');
+
+    view.unmount();
+    hocMounted.unmount();
+    env.disposeEffects();
+  } finally {
+    env.restoreGlobals();
+  }
+});
+
+test('archive guard: all branch keeps native atomic semantics, shows inline error on active refusal, pref toggle persists and bypasses guard', async () => {
+  const env = makeEnv();
+  try {
+    env.setWsState({
+      ...env.getWsState(),
+      items: [{ workspaceId: 'w-arc', title: 'ArcDemo', path: '/p/arc', sessionIds: ['p1', 'f1'], createdAt: '2026-01-01' }],
+      archivedSessionIds: [],
+      pinnedSessionIds: ['p1'],
+    });
+    const mini = createMiniReact();
+    const api = createClientModule(mini.React, core, ReactDOMStub, createArchiveGuard);
+    api.apply(env.ctx);
+
+    env.nativeArchiveHandlers.archiveAll = async (workspaceId) => {
+      env.nativeArchiveAllCalls.push(workspaceId);
+      throw Object.assign(new Error('Workspace has active sessions'), { name: 'WorkspaceArchiveError', rpcError: { code: 'workspace/sessions-active' } });
+    };
+    const reg = env.registeredSlots.find(r => r.opts.name === 'shell.overlay');
+    const rt = makeGuardRuntime(mini);
+    const view = rt.mountOverlay(reg.comp);
+
+    let settled = false;
+    const p1 = env.ctx.workspaces.archiveAllSessions('w-arc').then((v) => { settled = true; return v; });
+    let r = view.render();
+    getByTestId(r.formTree, 'dtf-archive-all-confirm').props.onClick();
+    await new Promise(r => setTimeout(r, 10));
+    r = view.render();
+    assert.equal(settled, false, 'outer promise not settled yet while error dialog open');
+    assert.equal(env.nativeArchiveAllCalls.length, 1, 'native archiveAllSessions called once for all-branch');
+    assert.equal(findElements(r.formTree, n => n.props?.role === 'alert').length, 1, 'inline error alert rendered, modal stays open');
+
+    getByTestId(r.formTree, 'dtf-archive-cancel').props.onClick();
+    assert.deepEqual(await p1, [], 'cancel after error settles outer promise cleanly');
+    assert.deepEqual(env.getWsState().archivedSessionIds, [], 'refused native archive did not write any archive ids');
+
+    env.nativeArchiveHandlers.archiveAll = async (workspaceId) => {
+      env.nativeArchiveAllCalls.push(workspaceId);
+      return ['p1', 'f1'];
+    };
+    const p2 = env.ctx.workspaces.archiveAllSessions('w-arc');
+    r = view.render();
+    getByTestId(r.formTree, 'dtf-archive-all-confirm').props.onClick();
+    const list2 = await p2;
+    await new Promise(r => setTimeout(r, 0));
+    r = view.render();
+    assert.deepEqual(list2, ['p1', 'f1']);
+    assert.ok(findToastFactoryNode(r.outerTree), 'success summary toast shown');
+
+    // Modal itself never carries a checkbox that could silently disable pin protection
+    const p3 = env.ctx.workspaces.archiveAllSessions('w-arc');
+    r = view.render();
+    assert.equal(findElements(r.formTree, n => n.type === 'input').length, 0, 'modal has no preference checkbox');
+    assert.equal(getByTestId(r.formTree, 'dtf-archive-cancel').props['data-modal-autofocus'], '', 'initial modal focus target is Cancel, never an action');
+    assert.equal(getByTestId(r.formTree, 'dtf-archive-keep-pinned').props['data-modal-autofocus'], undefined, 'action button does not steal initial autofocus');
+    getByTestId(r.formTree, 'dtf-archive-cancel').props.onClick();
+    await p3;
+
+    // Settings are toggled in the persistent Plugins-page settings card (plugins.bundle.config)
+    const settingsReg = env.registeredSlots.find(rec => rec.opts.name === 'plugins.bundle.config' && rec.opts.key === 'dsh-today-focus');
+    assert.ok(settingsReg, 'SettingsCard registered into plugins.bundle.config with package key');
+    const mSummary = mini.mount(settingsReg.comp, { view: 'summary' });
+    assert.equal(mSummary.render(), 'guard=settings.on;pin=settings.on', 'summary view reflects initial enabled switches');
+    mSummary.unmount();
+
+    const settingsView = mini.mount(settingsReg.comp, { view: 'page' }, { expandComponents: true });
+    let st = settingsView.render();
+    const guardSwitch = getByTestId(st, 'dtf-settings-guard-switch');
+    assert.equal(guardSwitch.props.checked, true, 'archive guard switch on by default');
+    guardSwitch.props.onChange({ target: { checked: false } });
+    st = settingsView.render();
+    assert.equal(getByTestId(st, 'dtf-settings-guard-switch').props.checked, false, 'settings switch re-renders unchecked via prefs subscription');
+    assert.equal(env.getViewPrefs().archiveGuard, false, 'archiveGuard:false persisted to dsh.today-focus.prefs.v1');
+
+    // Guard disabled: subsequent call bypasses modal straight to native
+    const beforeNativeCount = env.nativeArchiveAllCalls.length;
+    const pDirect = env.ctx.workspaces.archiveAllSessions('w-arc');
+    const directList = await pDirect;
+    assert.deepEqual(directList, ['p1', 'f1']);
+    assert.equal(env.nativeArchiveAllCalls.length, beforeNativeCount + 1, 'guard disabled -> delegates straight to native without modal');
+    r = view.render();
+    assert.equal(r.formTree, null, 'no modal opened when guard disabled');
+
+    // Turn guard BACK ON from the same persistent settings card (proves discoverable recovery)
+    getByTestId(st, 'dtf-settings-guard-switch').props.onChange({ target: { checked: true } });
+    st = settingsView.render();
+    assert.equal(env.getViewPrefs().archiveGuard, true, 'guard can be re-enabled from Plugins settings UI without touching localStorage');
+    assert.equal(getByTestId(st, 'dtf-settings-guard-switch').props.checked, true);
+
+    // Auto-pin switch also wired to prefs and schedules reconcile
+    assert.equal(getByTestId(st, 'dtf-settings-pin-switch').props.checked, true);
+    getByTestId(st, 'dtf-settings-pin-switch').props.onChange({ target: { checked: false } });
+    assert.equal(env.getViewPrefs().autoPinSessions, false, 'autoPinSessions:false persisted from settings card');
+    settingsView.unmount();
+
+    env.disposeEffects();
+    assert.equal(settingsReg.disposed, true, 'plugins.bundle.config registration disposed on plugin teardown');
+  } finally {
+    try { view?.unmount(); } catch {}
+    env.disposeEffects();
+    env.restoreGlobals();
+  }
+});
+
+test('archive guard toast shadow: priority -10 shadows base workspace.toast entry, suppresses count 0 and armed runs, delegates otherwise, cleans up', () => {
+  const env = makeEnv();
+  try {
+    const BaseToastComp = function BaseToast() { return null; };
+    const baseStore = { getSnapshot: () => ({}), subscribe: () => () => {} };
+    const baseInject = () => ({});
+    env.toastEntries.push({
+      component: BaseToastComp,
+      options: { key: 'workspaceSessionsArchived', priority: 0 },
+      locale: 'workspace',
+      store: baseStore,
+      inject: baseInject,
+    });
+
+    const mini = createMiniReact();
+    const api = createClientModule(mini.React, core, ReactDOMStub, createArchiveGuard);
+    api.apply(env.ctx);
+
+    const shadowReg = env.registeredSlots.find(r => r.opts.name === 'workspace.toast' && r.opts.key === 'workspaceSessionsArchived' && r.opts.priority === -10);
+    assert.ok(shadowReg, 'priority -10 shadow registration created via public slots.register');
+    assert.equal(shadowReg.opts.store, baseStore, 'store handle forwarded');
+    assert.equal(shadowReg.opts.inject, baseInject, 'inject factory forwarded');
+
+    let dismissed = 0;
+    const m0 = mini.mount(shadowReg.comp, { count: 0, dismissToast: () => { dismissed += 1; } });
+    const t0 = m0.render();
+    assert.equal(t0, null, 'count 0 workspace archive toast suppressed');
+    assert.equal(dismissed, 1, 'dismissToast called so rowToast state does not linger');
+    m0.unmount();
+
+    const m1 = mini.mount(shadowReg.comp, { count: 5, dismissToast: () => {} });
+    const t1 = m1.render();
+    assert.equal(t1.type, BaseToastComp, 'normal toast delegates to original ArchiveToastEntry');
+    assert.equal(t1.props.count, 5);
+    m1.unmount();
+
+    env.disposeEffects();
+    assert.equal(shadowReg.disposed, true, 'shadow slot registration disposed cleanly on plugin teardown');
+  } finally {
+    env.restoreGlobals();
+  }
+});
+
+test('search input regression: searchActive sync defers to macrotask after onChange so controlled input never loses characters', async () => {
+  const env = makeEnv();
+  let mounted = null;
+  try {
+    const fakeInput = { value: '' };
+    globalThis.document.querySelector = (sel) => (sel === '[data-sidebar-workspace-header] input' ? fakeInput : null);
+
+    const mini = createMiniReact();
+    // Count only our HOC viewSource store notifications so we emulate React rendering ONLY when subscribed store notifies
+    let pendingViewNotifies = 0;
+    const origUseSES = mini.React.useSyncExternalStore.bind(mini.React);
+    mini.React.useSyncExternalStore = (subscribe, getSnapshot) => origUseSES((fn) => subscribe(() => { pendingViewNotifies += 1; fn(); }), getSnapshot);
+
+    const api = createClientModule(mini.React, core);
+    api.apply(env.ctx);
+
+    const Boundary = env.slotEntries[0].component;
+    const base = makeBrowserProps(env);
+    const bProps = Boundary(base).props;
+    const HOC = Boundary(base).type;
+    mounted = mini.mount(HOC, {
+      ...bProps,
+      ...base,
+      actions: { ...base.actions, setArchivedFilter: () => {}, setGroupExpanded: () => {}, retainAccountKeys: () => {} },
+    });
+
+    // Emulate React controlled input commit: DOM value only written when React renders/commits
+    let query = '';
+    const flushIfNotified = () => {
+      if (pendingViewNotifies > 0) {
+        pendingViewNotifies = 0;
+        mounted.render();
+        fakeInput.value = query; // commitHostUpdate writes props.value into input DOM node
+      }
+    };
+    const renderProjectedIds = () => {
+      flushIfNotified();
+      const tree = mounted.render();
+      return findElements(tree, n => n && n.type === env.rawBrowser)[0].props.useSessions(s => s).ids;
+    };
+    pendingViewNotifies = 0;
+    renderProjectedIds();
+    assert.ok(!renderProjectedIds().includes('s-old'), 'without query, non-today session hidden by Today filter');
+
+    const target = { closest: (sel) => (sel === '[data-sidebar-workspace-header]' ? {} : null) };
+
+    // Simulate browser typing 'x': native value insert first, then input event dispatch with microtask checkpoints between listeners.
+    fakeInput.value = 'x';
+    for (const fn of [...(env.docListeners['input'] || [])]) {
+      fn({ target, key: 'x', type: 'input' });
+      await Promise.resolve(); // post-callback microtask checkpoint (browsers run microtasks here!)
+      flushIfNotified();       // React only commits if store notification happened
+    }
+    flushIfNotified();
+    const onChangeSawValue = fakeInput.value;
+    query = onChangeSawValue;  // React onChange setQuery(e.target.value)
+    fakeInput.value = query;   // React commits new query
+    mounted.render();
+    assert.equal(onChangeSawValue, 'x', 'React onChange must read typed character, not stale empty value');
+    assert.equal(query, 'x', 'controlled query state becomes typed character');
+
+    // Flush scheduled macrotask timers -> searchActive engages -> full list searchable, value intact
+    await new Promise(r => setTimeout(r, 20));
+    const searchedIds = renderProjectedIds();
+    assert.ok(searchedIds.includes('s-old'), 'non-today session becomes searchable once searchActive engages');
+    assert.equal(fakeInput.value, 'x', 'input DOM value stays intact after searchActive engages');
+
+    // Clear input -> after onChange and macrotask, Today filter restores
+    fakeInput.value = '';
+    for (const fn of [...(env.docListeners['input'] || [])]) {
+      fn({ target, key: '', type: 'input' });
+      await Promise.resolve();
+      flushIfNotified();
+    }
+    query = fakeInput.value;
+    fakeInput.value = query;
+    mounted.render();
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(!renderProjectedIds().includes('s-old'), 'Today filter restores after clearing search query');
+
+    // Dispose cancels pending timer cleanly
+    fakeInput.value = 'z';
+    for (const fn of [...(env.docListeners['input'] || [])]) {
+      fn({ target, type: 'input' });
+    }
+    env.disposeEffects();
+    await new Promise(r => setTimeout(r, 15));
+  } finally {
+    try { mounted?.unmount(); } catch (_) {}
+    env.disposeEffects();
+    env.restoreGlobals();
+  }
+});
+

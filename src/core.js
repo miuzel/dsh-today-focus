@@ -401,6 +401,62 @@ export function mergeVisibleOrderIntoFull(fullOrder, partialOrder) {
 }
 
 /**
+ * Partition a workspace's members for the archive guard dialog.
+ * Mirrors Host `archiveAllSessions` candidate selection (`!archivedSet.has(id)`),
+ * deduplicated while preserving member order, then split by native pin membership.
+ */
+export function partitionArchiveCandidates(workspaceItem, archivedSessionIds, pinnedSessionIds) {
+  const archived = new Set(archivedSessionIds || []);
+  const pinned = new Set(pinnedSessionIds || []);
+  const seen = new Set();
+  const unarchivedIds = [];
+  for (const id of workspaceItem?.sessionIds || []) {
+    if (seen.has(id) || archived.has(id)) continue;
+    seen.add(id);
+    unarchivedIds.push(id);
+  }
+  const nonPinnedIds = unarchivedIds.filter(id => !pinned.has(id));
+  const pinnedIds = unarchivedIds.filter(id => pinned.has(id));
+  return {
+    unarchivedIds,
+    nonPinnedIds,
+    pinnedIds,
+    totalCount: unarchivedIds.length,
+    nonPinnedCount: nonPinnedIds.length,
+    pinnedCount: pinnedIds.length,
+  };
+}
+
+/**
+ * Sequentially archive non-pinned sessions via an injected `archiveSessionFn(id)`.
+ * Sessions refused for running activity (`workspace/session-active` or
+ * `workspace/sessions-active`) land in `skippedActiveIds`; other errors in `failedIds`.
+ * Input array is never mutated; `onProgress(done, total)` fires after each item settles.
+ */
+export async function runNonPinnedArchive(nonPinnedIds, archiveSessionFn, onProgress) {
+  const archivedIds = [];
+  const skippedActiveIds = [];
+  const failedIds = [];
+  const total = nonPinnedIds.length;
+  for (let i = 0; i < total; i += 1) {
+    const id = nonPinnedIds[i];
+    try {
+      await archiveSessionFn(id);
+      archivedIds.push(id);
+    } catch (error) {
+      const code = error?.rpcError?.code ?? error?.code;
+      if (code === 'workspace/session-active' || code === 'workspace/sessions-active') {
+        skippedActiveIds.push(id);
+      } else {
+        failedIds.push(id);
+      }
+    }
+    if (typeof onProgress === 'function') onProgress(i + 1, total);
+  }
+  return { archivedIds, skippedActiveIds, failedIds };
+}
+
+/**
  * Pure auto-pin planner. Ownership is explicit:
  * - Only ids WE pin (and record in `autoPinned`) are ever candidates for our unpin.
  * - Ids already pinned by the user are never claimed into `autoPinned`.

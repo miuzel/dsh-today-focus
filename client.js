@@ -5,6 +5,13 @@ window.__ModuleLoader__.load({
     const module = { exports: {} };
     const exports = module.exports;
     const React = require('react');
+    let __dtfReactDom = null;
+    try {
+      const rd = require('react-dom');
+      __dtfReactDom = (rd && typeof rd.createPortal === 'function') ? rd : (rd && rd.default) || null;
+    } catch (_) {
+      __dtfReactDom = null;
+    }
     /**
  * Pure domain logic for dsh-today-focus.
  * No DOM, storage, Cordis, or React access here: every function is deterministic
@@ -408,6 +415,62 @@ function mergeVisibleOrderIntoFull(fullOrder, partialOrder) {
 }
 
 /**
+ * Partition a workspace's members for the archive guard dialog.
+ * Mirrors Host `archiveAllSessions` candidate selection (`!archivedSet.has(id)`),
+ * deduplicated while preserving member order, then split by native pin membership.
+ */
+function partitionArchiveCandidates(workspaceItem, archivedSessionIds, pinnedSessionIds) {
+  const archived = new Set(archivedSessionIds || []);
+  const pinned = new Set(pinnedSessionIds || []);
+  const seen = new Set();
+  const unarchivedIds = [];
+  for (const id of workspaceItem?.sessionIds || []) {
+    if (seen.has(id) || archived.has(id)) continue;
+    seen.add(id);
+    unarchivedIds.push(id);
+  }
+  const nonPinnedIds = unarchivedIds.filter(id => !pinned.has(id));
+  const pinnedIds = unarchivedIds.filter(id => pinned.has(id));
+  return {
+    unarchivedIds,
+    nonPinnedIds,
+    pinnedIds,
+    totalCount: unarchivedIds.length,
+    nonPinnedCount: nonPinnedIds.length,
+    pinnedCount: pinnedIds.length,
+  };
+}
+
+/**
+ * Sequentially archive non-pinned sessions via an injected `archiveSessionFn(id)`.
+ * Sessions refused for running activity (`workspace/session-active` or
+ * `workspace/sessions-active`) land in `skippedActiveIds`; other errors in `failedIds`.
+ * Input array is never mutated; `onProgress(done, total)` fires after each item settles.
+ */
+async function runNonPinnedArchive(nonPinnedIds, archiveSessionFn, onProgress) {
+  const archivedIds = [];
+  const skippedActiveIds = [];
+  const failedIds = [];
+  const total = nonPinnedIds.length;
+  for (let i = 0; i < total; i += 1) {
+    const id = nonPinnedIds[i];
+    try {
+      await archiveSessionFn(id);
+      archivedIds.push(id);
+    } catch (error) {
+      const code = error?.rpcError?.code ?? error?.code;
+      if (code === 'workspace/session-active' || code === 'workspace/sessions-active') {
+        skippedActiveIds.push(id);
+      } else {
+        failedIds.push(id);
+      }
+    }
+    if (typeof onProgress === 'function') onProgress(i + 1, total);
+  }
+  return { archivedIds, skippedActiveIds, failedIds };
+}
+
+/**
  * Pure auto-pin planner. Ownership is explicit:
  * - Only ids WE pin (and record in `autoPinned`) are ever candidates for our unpin.
  * - Ids already pinned by the user are never claimed into `autoPinned`.
@@ -522,6 +585,656 @@ function planAutoPin(input) {
   return { toPin, toUnpin: cappedUnpin, nextAuto, nextManual };
 }
     /**
+ * Confirmation guard for native workspace `archiveAllSessions` ("归档所有会话").
+ *
+ * Why this exists: DSH's built-in workspace menu action executes without confirmation,
+ * clears native pins for every archived session (mutually exclusive with archived on
+ * Host), and shows a count-only toast with no bulk Undo. We wrap the single funnel
+ * `ctx.workspaces.archiveAllSessions` (also reached by `uiWorkspace.archiveAllSessions`)
+ * and offer a DSH-themed modal with:
+ *   ① 仅归档非置顶会话 (default recommended; keeps pinned rows and their pins)
+ *   ② 全部归档（含清除所有 Pin） (native atomic archiveAllSessions semantics)
+ *   取消 / Escape / mask click (settles outer promise with [] so nothing runs).
+ *
+ * No ui-primitives imports: Modal markup, token names and modal-layer focus/Escape/Tab
+ * behavior are adapted from dsh-client-ui-primitives Modal.tsx / useModalLayer.ts.
+ * Summary feedback renders through DSH's own `workspace.toast.content` factory, and a
+ * priority-shadowed `workspace.toast` entry delegates to the original ArchiveToastEntry
+ * except for our own handled runs (avoiding a duplicate count-only toast).
+ */
+
+const GUARD_CSS = `
+.dtf-guard-root {
+  pointer-events: auto;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(24px, var(--dsh-frame-overlay-top, 24px)) 24px;
+  box-sizing: border-box;
+}
+.dtf-guard-mask {
+  position: absolute;
+  inset: var(--dsh-frame-chrome-top, 0px) 0 0;
+  backdrop-filter: var(--dsw-mask-blur);
+  background: var(--dsw-alias-bg-mask-1);
+}
+.dtf-guard-dialog {
+  box-sizing: border-box;
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: min(440px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 0 0 24px;
+  border: 0;
+  border-radius: var(--dsw-radius-panel, 28px);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-elevation-prominent);
+  outline: none;
+}
+.dtf-guard-dialog:focus { outline: none; }
+.dtf-guard-content {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  box-sizing: border-box;
+}
+.dtf-guard-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 22px 24px 12px;
+}
+.dtf-guard-close:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover) !important;
+}
+.dtf-guard-opt-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent) !important;
+}
+.dtf-guard-opt-danger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover) !important;
+}
+.dtf-guard-footer-cancel:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover) !important;
+}
+.dtf-guard-opt:focus-visible,
+.dtf-guard-close:focus-visible,
+.dtf-guard-footer-cancel:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+.dtf-guard-opt:disabled,
+.dtf-guard-footer-cancel:disabled {
+  opacity: 0.45;
+}
+.dtf-settings-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 14px 2px;
+}
+.dtf-settings-row + .dtf-settings-row {
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.dtf-settings-row label {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  cursor: pointer;
+  padding-top: 2px;
+}
+.dtf-settings-row input[type="checkbox"]:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+`;
+
+function createArchiveGuard(opts) {
+  const { React, ReactDOM, core } = opts;
+  const h = React.createElement;
+  const createPortal = ReactDOM && typeof ReactDOM.createPortal === 'function'
+    ? ReactDOM.createPortal.bind(ReactDOM)
+    : null;
+
+  const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]';
+  const MENU_POPUP_SELECTOR = '[data-menu-popup], [role="menu"]';
+  const modalStack = [];
+
+  function focusQuietly(el) {
+    if (!el || typeof el.focus !== 'function') return;
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+  }
+
+  /** Modal keyboard ownership and focus restoration (adapted from useModalLayer.ts). */
+  function useModalLayer(dialogRef, open, onClose) {
+    const closeRef = React.useRef(onClose);
+    closeRef.current = onClose;
+    React.useLayoutEffect(() => {
+      if (!open || dialogRef.current === null) return undefined;
+      const element = dialogRef.current;
+      const doc = element.ownerDocument || document;
+      const previous = doc.activeElement;
+      const layer = { element, close: () => closeRef.current() };
+      modalStack.push(layer);
+      const initial = element.querySelector('[data-modal-autofocus]:not(:disabled)')
+        ?? element.querySelector(FOCUSABLE)
+        ?? element;
+      if (!element.contains(doc.activeElement)) focusQuietly(initial);
+
+      const keydown = (event) => {
+        if (modalStack[modalStack.length - 1] !== layer) return;
+        if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+        if (event.key === 'Escape' && !event.shiftKey) {
+          event.preventDefault();
+          if (!event.repeat) closeRef.current();
+          return;
+        }
+        if (event.key !== 'Tab') return;
+        if (doc.activeElement?.closest?.(MENU_POPUP_SELECTOR)) return;
+        const items = [...element.querySelectorAll(FOCUSABLE)].filter(item => !item.closest('[inert], [hidden]'));
+        const first = items[0] ?? element;
+        const last = items[items.length - 1] ?? element;
+        const atEdge = event.shiftKey ? doc.activeElement === first : doc.activeElement === last;
+        if (doc.activeElement === element || !element.contains(doc.activeElement) || atEdge) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      };
+      doc.addEventListener('keydown', keydown);
+      return () => {
+        const idx = modalStack.indexOf(layer);
+        const wasTop = idx !== -1 && idx === modalStack.length - 1;
+        if (idx !== -1) modalStack.splice(idx, 1);
+        doc.removeEventListener('keydown', keydown);
+        if (wasTop && previous && previous.isConnected && !previous.closest?.('[inert], [hidden]')) {
+          focusQuietly(previous);
+        }
+      };
+    }, [dialogRef, open]);
+  }
+
+  function createObservable(initial) {
+    let value = initial;
+    const listeners = new Set();
+    return {
+      getSnapshot: () => value,
+      subscribe: (fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+      set(next) {
+        if (Object.is(value, next)) return;
+        value = next;
+        for (const fn of [...listeners]) fn();
+      },
+    };
+  }
+
+  const requestStore = createObservable(null);
+  const toastStore = createObservable(null);
+  const prefsStore = createObservable(0);
+  const unsubPrefsStore = typeof opts.subscribePrefs === 'function'
+    ? opts.subscribePrefs(() => { prefsStore.set(prefsStore.getSnapshot() + 1); })
+    : null;
+  let seq = 0;
+  let activePending = null; // { request, resolve, settled, promise, originalFn, thisArg }
+  let suppressNextNativeToast = false;
+  let suppressResetTimer = null;
+  let disposed = false;
+
+  function clearSummaryToast() {
+    toastStore.set(null);
+  }
+
+  function showSummaryToast(text, tone, showArchivedAction) {
+    seq += 1;
+    toastStore.set({
+      seq,
+      text,
+      tone: tone || 'success',
+      holdMs: 6500,
+      showArchivedAction: Boolean(showArchivedAction),
+    });
+  }
+
+  function armSuppressNativeToast() {
+    suppressNextNativeToast = true;
+    if (suppressResetTimer) clearTimeout(suppressResetTimer);
+    suppressResetTimer = setTimeout(() => { suppressNextNativeToast = false; suppressResetTimer = null; }, 1500);
+  }
+
+  function consumeSuppressNativeToast(props) {
+    if (props && typeof props.count === 'number' && props.count === 0) return true;
+    if (suppressNextNativeToast) {
+      suppressNextNativeToast = false;
+      if (suppressResetTimer) clearTimeout(suppressResetTimer);
+      suppressResetTimer = null;
+      return true;
+    }
+    return false;
+  }
+
+  function settlePending(value) {
+    if (!activePending || activePending.settled) return;
+    activePending.settled = true;
+    const pending = activePending;
+    activePending = null;
+    requestStore.set(null);
+    pending.resolve(value);
+  }
+
+  function setGuardEnabled(enabled) {
+    opts.updatePrefs({ archiveGuard: Boolean(enabled) });
+  }
+
+  function isGuardEnabled() {
+    return opts.getPrefs().archiveGuard !== false;
+  }
+
+  /** Wraps ctx.workspaces.archiveAllSessions; returns native-compatible Promise<SessionId[]>. */
+  function interceptArchiveAll(workspaceId, originalFn, thisArg) {
+    const targetThis = thisArg || opts.ctx.workspaces;
+    const callOriginal = () => Promise.resolve(originalFn.call(targetThis, workspaceId));
+    if (!isGuardEnabled() || disposed) return callOriginal();
+
+    if (activePending && activePending.request) {
+      if (activePending.request.workspaceId === workspaceId && activePending.promise) {
+        return activePending.promise;
+      }
+      // Another workspace's confirmation modal is open; ignore concurrent duplicate prompts.
+      return Promise.resolve([]);
+    }
+
+    let ws;
+    try { ws = opts.getWorkspaceSnapshot(); } catch (_) { return callOriginal(); }
+    const workspaceItem = (ws?.items || []).find(w => w.workspaceId === workspaceId);
+    if (!workspaceItem) return callOriginal();
+    const stats = core.partitionArchiveCandidates(workspaceItem, ws?.archivedSessionIds, ws?.pinnedSessionIds);
+    if (stats.totalCount === 0) return callOriginal();
+
+    const request = {
+      requestId: ++seq,
+      workspaceId,
+      workspaceTitle: workspaceItem.title || workspaceItem.path || String(workspaceId),
+      ...stats,
+    };
+    let resolveFn;
+    const promise = new Promise((resolve) => { resolveFn = resolve; });
+    activePending = {
+      request,
+      resolve: resolveFn,
+      settled: false,
+      promise,
+      originalFn,
+      thisArg: targetThis,
+    };
+    requestStore.set(request);
+    return promise;
+  }
+
+  /** Executes branch inside an open modal; settles outer promise on success; throws on failure. */
+  async function runBranch(mode, onProgress) {
+    const pending = activePending;
+    if (!pending || pending.settled) return [];
+    const req = pending.request;
+    if (mode === 'all') {
+      const archived = await pending.originalFn.call(pending.thisArg, req.workspaceId);
+      const list = Array.isArray(archived) ? archived : [];
+      const n = list.length;
+      armSuppressNativeToast();
+      const key = req.pinnedCount > 0 ? 'guard.doneAllWithPin' : 'guard.doneAllNoPin';
+      showSummaryToast(opts.t(key, { n, pinned: req.pinnedCount }), req.pinnedCount > 0 ? 'warning' : 'success', n > 0);
+      settlePending(list);
+      return list;
+    }
+
+    // keep-pinned branch: archive non-pinned unarchived ids individually; never touch pinned rows.
+    const result = await core.runNonPinnedArchive(
+      req.nonPinnedIds,
+      (id) => opts.archiveOneSession(id),
+      (done, total) => onProgress?.(done, total),
+    );
+    const wsAfter = (() => { try { return opts.getWorkspaceSnapshot(); } catch (_) { return null; } })();
+    const currentPinnedSet = new Set(wsAfter?.pinnedSessionIds || []);
+    const keptPinnedCount = req.pinnedIds.filter(id => currentPinnedSet.has(id)).length;
+
+    armSuppressNativeToast();
+    const tone = (result.skippedActiveIds.length > 0 || result.failedIds.length > 0) ? 'warning' : 'success';
+    const text = opts.t(tone === 'success' ? 'guard.doneKeepClean' : 'guard.doneKeepMixed', {
+      archived: result.archivedIds.length,
+      kept: keptPinnedCount,
+      skipped: result.skippedActiveIds.length,
+      failed: result.failedIds.length,
+    });
+    showSummaryToast(text, tone, result.archivedIds.length > 0);
+    settlePending(result.archivedIds);
+    return result.archivedIds;
+  }
+
+  function dialogMarkup(request, state) {
+    const { busy, error, progress, onCancel, onRun, t, dialogRef } = state;
+    const closeIcon = h('svg', {
+      width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.5, strokeLinecap: 'round', 'aria-hidden': true,
+    }, h('path', { d: 'M4 4l8 8M12 4l-8 8' }));
+    const warnIcon = h('svg', {
+      width: 18, height: 18, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+      strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      style: { flex: 'none', marginTop: '3px', color: 'var(--dsw-alias-state-warn-primary)' },
+    }, h('path', { d: 'M10 3.2 2.6 16.4h14.8L10 3.2Z' }), h('path', { d: 'M10 8v3.6' }));
+
+    const optionButton = (mode, title, detail, variant, disabled) => {
+      const baseStyle = {
+        display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px',
+        width: '100%', boxSizing: 'border-box', textAlign: 'left', cursor: disabled ? 'not-allowed' : 'pointer',
+        padding: '12px 14px', borderRadius: 'var(--dsw-radius-md, 12px)', border: 'none',
+        transition: 'background-color 120ms ease',
+      };
+      if (variant === 'primary') {
+        return h('button', {
+          key: mode, type: 'button', disabled,
+          className: 'dtf-guard-opt dtf-guard-opt-primary',
+          'data-testid': 'dtf-archive-keep-pinned',
+          onClick: () => onRun(mode),
+          style: {
+            ...baseStyle,
+            background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent)',
+            boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-business-primary) 50%, transparent)',
+            color: 'var(--dsw-alias-label-primary)',
+          },
+        },
+        h('span', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 500 } }, title),
+        h('span', { style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } }, detail));
+      }
+      return h('button', {
+        key: mode, type: 'button', disabled,
+        className: 'dtf-guard-opt dtf-guard-opt-danger',
+        'data-testid': 'dtf-archive-all-confirm',
+        onClick: () => onRun(mode),
+        style: {
+          ...baseStyle,
+          background: 'transparent',
+          boxShadow: request.pinnedCount > 0
+            ? 'inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-error-primary) 28%, transparent)'
+            : 'inset 0 0 0 1px var(--dsw-alias-border-l3)',
+          color: 'var(--dsw-alias-label-primary)',
+        },
+      },
+      h('span', {
+        style: {
+          fontSize: '14px', lineHeight: '20px', fontWeight: 500,
+          color: request.pinnedCount > 0 ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-primary)',
+        },
+      }, title),
+      h('span', { style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } }, detail));
+    };
+
+    const keepDetail = request.nonPinnedCount > 0
+      ? t('guard.optionKeepDetail', { n: request.nonPinnedCount, kept: request.pinnedCount })
+      : t('guard.optionKeepEmpty', { kept: request.pinnedCount });
+    const allDetail = request.pinnedCount > 0
+      ? t('guard.optionAllDetailPin', { n: request.totalCount, pinned: request.pinnedCount })
+      : t('guard.optionAllDetailNoPin', { n: request.totalCount });
+
+    return h('div', { className: 'dtf-guard-root', role: 'presentation' },
+      h('div', {
+        className: 'dtf-guard-mask', 'aria-hidden': 'true',
+        onClick: () => { if (!busy) onCancel(); },
+      }),
+      h('div', {
+        ref: dialogRef,
+        tabIndex: -1,
+        className: 'dtf-guard-dialog',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': t('guard.title'),
+        onKeyDown: (event) => {
+          // Never let a bare Enter on the dialog container trigger any action.
+          if (event.key === 'Enter' && event.target === event.currentTarget) event.preventDefault();
+        },
+      },
+      h('div', { className: 'dtf-guard-content' },
+        h('div', { className: 'dtf-guard-header' },
+          h('h2', {
+            style: { margin: 0, fontSize: '16px', lineHeight: '24px', fontWeight: 500, display: 'flex', alignItems: 'flex-start', gap: '8px', color: 'var(--dsw-alias-label-primary)' },
+          }, warnIcon, t('guard.title')),
+          h('button', {
+            type: 'button', className: 'dtf-guard-close', 'aria-label': t('guard.closeAria'), disabled: busy,
+            onClick: onCancel,
+            style: {
+              flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              width: '28px', height: '28px', padding: 0, border: 'none',
+              borderRadius: 'var(--dsw-radius-sm, 8px)', background: 'transparent',
+              cursor: busy ? 'not-allowed' : 'pointer', color: 'var(--dsw-alias-label-secondary)',
+            },
+          }, closeIcon)),
+        h('p', {
+          style: { margin: 0, padding: '0 24px', fontSize: '14px', lineHeight: '22px', color: 'var(--dsw-alias-label-primary)' },
+        }, t('guard.desc', { workspace: request.workspaceTitle, total: request.totalCount, pinned: request.pinnedCount })),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '14px', padding: '0 24px' } },
+          optionButton('keep-pinned', t('guard.optionKeepTitle'), keepDetail, 'primary', busy || request.nonPinnedCount === 0),
+          optionButton('all', t('guard.optionAllTitle'), allDetail, 'danger', busy),
+          h('div', { style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' } }, t('guard.footnote')),
+          busy && h('div', {
+            role: 'status',
+            style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+          }, progress
+            ? t('guard.progress', { done: progress.done, total: progress.total })
+            : t('guard.pendingAll')),
+          error && h('div', {
+            role: 'alert',
+            style: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary)', wordBreak: 'break-word' },
+          }, error))),
+      h('div', {
+        style: {
+          display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', padding: '0 24px',
+        },
+      },
+      h('button', {
+        type: 'button', disabled: busy, onClick: onCancel,
+        className: 'dtf-guard-footer-cancel',
+        'data-modal-autofocus': '',
+        'data-testid': 'dtf-archive-cancel',
+        style: {
+          boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+          height: '32px', padding: '0 14px', borderRadius: 'var(--dsw-radius-sm, 8px)', cursor: busy ? 'not-allowed' : 'pointer',
+          fontSize: '13px', lineHeight: '20px', border: 'none',
+          color: 'var(--dsw-alias-label-primary)', background: 'transparent',
+          boxShadow: 'inset 0 0 0 0.5px var(--dsw-alias-border-l3)',
+        },
+      }, t('guard.cancel')))));
+  }
+
+  function ArchiveGuardForm({ request, onClose, t }) {
+    const dialogRef = React.useRef(null);
+    const [busy, setBusy] = React.useState(false);
+    const [error, setError] = React.useState(null);
+    const [progress, setProgress] = React.useState(null);
+
+    const guardedClose = React.useCallback(() => {
+      if (busy) return;
+      onClose();
+    }, [busy, onClose]);
+
+    useModalLayer(dialogRef, true, guardedClose);
+
+    const run = React.useCallback((mode) => {
+      if (busy) return;
+      setBusy(true);
+      setError(null);
+      setProgress(null);
+      runBranch(mode, (done, total) => setProgress({ done, total })).then(
+        () => {
+          onClose(true);
+        },
+        (reason) => {
+          setBusy(false);
+          setProgress(null);
+          const msg = reason && reason.message ? reason.message : String(reason);
+          setError(msg);
+        },
+      );
+    }, [busy, onClose]);
+
+    return dialogMarkup(request, {
+      busy, error, progress,
+      onCancel: guardedClose,
+      onRun: run,
+      t,
+      dialogRef,
+    });
+  }
+
+  /** Renders settings into plugins.bundle.config (`view: 'summary' | 'page'`). */
+  function SettingsCard(props) {
+    React.useSyncExternalStore(prefsStore.subscribe, prefsStore.getSnapshot);
+    const guardOn = isGuardEnabled();
+    const pinOn = opts.getPrefs().autoPinSessions !== false;
+    if (props && props.view === 'summary') {
+      return opts.t('settings.summary', {
+        guard: opts.t(guardOn ? 'settings.on' : 'settings.off'),
+        pin: opts.t(pinOn ? 'settings.on' : 'settings.off'),
+      });
+    }
+    const row = (key, testId, title, desc, checked, onToggle) => h('div', {
+      key, className: 'dtf-settings-row',
+    },
+    h('div', { style: { flex: 1, minWidth: 0 } },
+      h('div', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, title),
+      h('div', { style: { marginTop: '4px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' } }, desc)),
+    h('label', null,
+      h('input', {
+        type: 'checkbox',
+        role: 'switch',
+        checked: Boolean(checked),
+        'aria-label': title,
+        'data-testid': testId,
+        onChange: (e) => onToggle(e.target.checked),
+        style: { margin: 0, width: 16, height: 16, accentColor: 'var(--dsw-alias-state-business-primary)' },
+      })));
+
+    return h('div', { className: 'dtf-settings-list', 'data-testid': 'dtf-settings-card' },
+      row('guard', 'dtf-settings-guard-switch', opts.t('settings.guardTitle'), opts.t('settings.guardDesc'), guardOn, (next) => setGuardEnabled(next)),
+      row('pin', 'dtf-settings-pin-switch', opts.t('settings.pinTitle'), opts.t('settings.pinDesc'), pinOn, (next) => opts.updatePrefs({ autoPinSessions: Boolean(next) })));
+  }
+
+  function OverlayComponent(slotProps) {
+    const request = React.useSyncExternalStore(requestStore.subscribe, requestStore.getSnapshot);
+    React.useSyncExternalStore(opts.extraSubscribe, opts.extraGetSnapshot);
+    const summaryToast = React.useSyncExternalStore(toastStore.subscribe, toastStore.getSnapshot);
+
+    const onFormClose = React.useCallback((alreadySettled) => {
+      if (!alreadySettled) settlePending([]);
+    }, []);
+
+    const modalNode = request
+      ? h(ArchiveGuardForm, {
+          key: request.requestId,
+          request,
+          onClose: onFormClose,
+          t: (...args) => opts.t(...args),
+        })
+      : null;
+    const renderedModal = createPortal ? createPortal(modalNode, document.body) : modalNode;
+
+    let toastNode = null;
+    if (summaryToast && typeof slotProps?.renderFactorySlot === 'function') {
+      const toastPayload = {
+        seq: summaryToast.seq,
+        text: summaryToast.text,
+        tone: summaryToast.tone,
+        holdMs: summaryToast.holdMs,
+        onDone: clearSummaryToast,
+      };
+      if (summaryToast.showArchivedAction) {
+        toastPayload.actions = [{
+          label: opts.t('guard.viewArchived'),
+          onClick: () => {
+            clearSummaryToast();
+            opts.onShowArchived?.();
+          },
+        }];
+      }
+      toastNode = slotProps.renderFactorySlot('workspace.toast.content', toastPayload);
+    }
+
+    return h(React.Fragment, null, renderedModal, toastNode);
+  }
+
+  // ---- Transparent workspace.toast priority shadow (priority -10 vs native 0) ----
+  let toastShadowDispose = null;
+  let originalArchiveToastComp = null;
+
+  function ShadowArchiveToast(props) {
+    const suppressed = consumeSuppressNativeToast(props);
+    React.useEffect(() => {
+      if (suppressed && typeof props.dismissToast === 'function') props.dismissToast();
+    }, [suppressed, props.dismissToast]);
+    if (suppressed || !originalArchiveToastComp) return null;
+    return h(originalArchiveToastComp, props);
+  }
+
+  function reconcileToastShadow() {
+    if (disposed || toastShadowDispose) return;
+    let baseEntry;
+    try {
+      baseEntry = (opts.ctx.slots.entries('workspace.toast') || [])
+        .find(e => e?.options?.key === 'workspaceSessionsArchived' && (e.options?.priority ?? 0) === 0);
+    } catch (_) {
+      return;
+    }
+    if (!baseEntry || typeof baseEntry.component !== 'function') return;
+    originalArchiveToastComp = baseEntry.component;
+    let disposeInner = null;
+    try {
+      disposeInner = opts.ctx.slots.register({
+        name: 'workspace.toast',
+        key: 'workspaceSessionsArchived',
+        priority: -10,
+        locale: baseEntry.locale,
+        store: baseEntry.store,
+        inject: baseEntry.inject,
+      }, ShadowArchiveToast);
+    } catch (_) {
+      return;
+    }
+    toastShadowDispose = () => {
+      try { disposeInner?.(); } catch (_) {}
+      toastShadowDispose = null;
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    // Settle any open prompt first so external callers never keep a hanging Promise.
+    settlePending([]);
+    disposed = true;
+    if (suppressResetTimer) clearTimeout(suppressResetTimer);
+    suppressResetTimer = null;
+    suppressNextNativeToast = false;
+    if (toastShadowDispose) toastShadowDispose();
+    if (unsubPrefsStore) { try { unsubPrefsStore(); } catch (_) {} }
+    toastStore.set(null);
+    requestStore.set(null);
+  }
+
+  return {
+    cssText: GUARD_CSS,
+    OverlayComponent,
+    SettingsCard,
+    interceptArchiveAll,
+    reconcileToastShadow,
+    dispose,
+    isGuardEnabled,
+    setGuardEnabled,
+  };
+}
+    /**
  * Client half factory for dsh-today-focus.
  * In `src/` this is an ES module for Node-side unit tests; `scripts/build-client.mjs`
  * strips the export keyword and wraps it inside the ModuleLoader factory closure.
@@ -537,7 +1250,7 @@ function planAutoPin(input) {
  *   the picker still lists every workspace while browsing stays scoped to today.
  */
 
-function createClientModule(React, core) {
+function createClientModule(React, core, ReactDOM, archiveGuardFactory) {
   const h = React.createElement;
   const PKG_NAME = 'dsh-today-focus';
   const NS = 'todayFocus';
@@ -564,6 +1277,31 @@ function createClientModule(React, core) {
     'menu.collapseAll': 'Collapse all workspaces',
     'menu.expandAll': 'Expand all workspaces',
     'notice.workspaceOrderLocked': 'Today view sorts by activity. Switch to All to reorder workspaces.',
+    'guard.title': 'Confirm archiving workspace sessions',
+    'guard.closeAria': 'Close dialog',
+    'guard.desc': 'Workspace "{workspace}" has {total} unarchived sessions ({pinned} pinned).',
+    'guard.optionKeepTitle': 'Archive non-pinned sessions only (recommended)',
+    'guard.optionKeepDetail': '{n} non-pinned candidates. Keeps all {kept} pinned sessions and their pins; running sessions are skipped.',
+    'guard.optionKeepEmpty': 'No non-pinned sessions to archive ({kept} pinned sessions stay visible).',
+    'guard.optionAllTitle': 'Archive all (clears all pins)',
+    'guard.optionAllDetailPin': 'Archives all {n} unarchived sessions (Host rejects batch if any are running) and clears {pinned} pins.',
+    'guard.optionAllDetailNoPin': 'Archives all {n} unarchived sessions (Host rejects batch if any are running).',
+    'guard.footnote': 'Archiving never deletes session logs or files, but restoring archives does not restore cleared pins.',
+    'guard.progress': 'Archiving… ({done} / {total})',
+    'guard.pendingAll': 'Running atomic batch archive on Host…',
+    'guard.cancel': 'Cancel',
+    'guard.viewArchived': 'Show archived',
+    'guard.doneAllWithPin': 'Archived {n} sessions and removed {pinned} pins (pins are not restored on unarchive)',
+    'guard.doneAllNoPin': 'Archived {n} sessions',
+    'guard.doneKeepClean': 'Archived {archived} non-pinned sessions; kept all {kept} pinned sessions and their pins',
+    'guard.doneKeepMixed': 'Archived {archived} non-pinned, kept {kept} pinned, skipped {skipped} active, {failed} failed',
+    'settings.summary': 'Archive guard: {guard} · Auto-pin today sessions: {pin}',
+    'settings.on': 'On',
+    'settings.off': 'Off',
+    'settings.guardTitle': 'Confirm before "Archive all sessions"',
+    'settings.guardDesc': 'Shows a confirmation dialog with a keep-pins option. Turning this off restores DSH native behavior: sessions are archived immediately and their pins are cleared.',
+    'settings.pinTitle': 'Auto-pin today\'s active sessions',
+    'settings.pinDesc': 'Pins today\'s active sessions with native Pin and releases stale auto-pins across days without touching manual pins. Turning this off releases auto-pins owned by this plugin right away.',
   };
   const UI_ZH = {
     'bar.regionAria': '今日工作区筛选',
@@ -583,6 +1321,31 @@ function createClientModule(React, core) {
     'menu.collapseAll': '全部折叠工作区',
     'menu.expandAll': '全部展开工作区',
     'notice.workspaceOrderLocked': '今日视图按活跃排序，工作区拖拽不落盘；切到「全部」可调整顺序',
+    'guard.title': '确认归档工作区内的会话',
+    'guard.closeAria': '关闭确认框',
+    'guard.desc': '工作区「{workspace}」有 {total} 个未归档会话（含 {pinned} 个置顶）。',
+    'guard.optionKeepTitle': '仅归档非置顶会话（推荐）',
+    'guard.optionKeepDetail': '{n} 个非置顶候选会话。保留全部 {kept} 个置顶会话及 Pin；正在运行的会话跳过、不归档。',
+    'guard.optionKeepEmpty': '没有可归档的非置顶会话（仍有 {kept} 个置顶会话保留显示）。',
+    'guard.optionAllTitle': '全部归档（含清除所有 Pin）',
+    'guard.optionAllDetailPin': '归档全部 {n} 个未归档会话（有运行会话则整批拒绝），并清除 {pinned} 个置顶 Pin。',
+    'guard.optionAllDetailNoPin': '归档全部 {n} 个未归档会话（有运行会话则 Host 整批拒绝）。',
+    'guard.footnote': '归档不会删除会话日志或文件；批量恢复归档后，被清除的 Pin 也不会自动还原。',
+    'guard.progress': '正在归档…（{done} / {total}）',
+    'guard.pendingAll': '正在请求 Host 执行整批归档…',
+    'guard.cancel': '取消',
+    'guard.viewArchived': '查看已归档',
+    'guard.doneAllWithPin': '已归档 {n} 个会话，同时清除了 {pinned} 个置顶标记（恢复归档不会自动还原 Pin）',
+    'guard.doneAllNoPin': '已归档 {n} 个会话',
+    'guard.doneKeepClean': '已归档 {archived} 个非置顶会话，完整保留 {kept} 个置顶会话及其 Pin',
+    'guard.doneKeepMixed': '已归档 {archived} 个非置顶会话，保留 {kept} 个置顶，跳过 {skipped} 个运行中的会话，失败 {failed} 个',
+    'settings.summary': '归档确认保护：{guard} · 自动置顶今日会话：{pin}',
+    'settings.on': '开启',
+    'settings.off': '关闭',
+    'settings.guardTitle': '「归档所有会话」确认保护',
+    'settings.guardDesc': '点击右键「归档所有会话」时先弹确认框，可选保留置顶的分支。关闭后恢复 DSH 原生行为：立即归档并清除全部置顶 Pin。',
+    'settings.pinTitle': '自动置顶今日活跃会话',
+    'settings.pinDesc': '用原生 Pin 自动置顶今日活跃会话，跨天释放非今日的自动 Pin，不动手动 Pin。关闭后立即释放本插件管理的自动 Pin。',
   };
 
   const COLLAPSE_ICON_D = 'M3.5 2.5 8 6l4.5-3.5M3.5 13.5 8 10l4.5 3.5';
@@ -638,7 +1401,7 @@ function createClientModule(React, core) {
   }
 
   function safeLoadPrefs() {
-    const defaults = { enabled: true, todayOnly: true, autoPinSessions: true, defaultCollapsed: true, maxAutoPins: core.DEFAULT_MAX_AUTO_PINS };
+    const defaults = { enabled: true, todayOnly: true, autoPinSessions: true, defaultCollapsed: true, maxAutoPins: core.DEFAULT_MAX_AUTO_PINS, archiveGuard: true };
     try {
       const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null');
       if (!raw || typeof raw !== 'object') return defaults;
@@ -647,6 +1410,7 @@ function createClientModule(React, core) {
         todayOnly: typeof raw.todayOnly === 'boolean' ? raw.todayOnly : defaults.todayOnly,
         autoPinSessions: typeof raw.autoPinSessions === 'boolean' ? raw.autoPinSessions : defaults.autoPinSessions,
         defaultCollapsed: typeof raw.defaultCollapsed === 'boolean' ? raw.defaultCollapsed : defaults.defaultCollapsed,
+        archiveGuard: typeof raw.archiveGuard === 'boolean' ? raw.archiveGuard : defaults.archiveGuard,
         maxAutoPins: Number.isInteger(raw.maxAutoPins) && raw.maxAutoPins >= 0
           ? Math.min(raw.maxAutoPins, 500)
           : defaults.maxAutoPins,
@@ -857,9 +1621,20 @@ function createClientModule(React, core) {
     try { t = ctx.locale.bind(NS); } catch (_) {}
 
     let prefs = safeLoadPrefs();
+    const prefsListeners = new Set();
+    function subscribePrefs(fn) {
+      prefsListeners.add(fn);
+      return () => { prefsListeners.delete(fn); };
+    }
+    function emitPrefsChanged() {
+      for (const fn of [...prefsListeners]) { try { fn(); } catch (_) {} }
+      bumpView();
+      scheduleReconcile();
+    }
     let todayOnlyOverride = null;
     let manualExpansion = {};
     let searchActive = false;
+    let searchSyncTimer = null;
     let dayClock = { dayStart: core.startOfLocalDay(Date.now()), todayKey: core.localDayKey(Date.now()) };
 
     // Integer-version observable for our in-memory view state (stable getSnapshot).
@@ -894,6 +1669,21 @@ function createClientModule(React, core) {
         searchActive = next;
         bumpView();
       }
+    }
+
+    // Run AFTER the current event finishes dispatching and React's onChange has
+    // committed `query`. A microtask queued in our capture-phase input listener
+    // runs at the post-listener microtask checkpoint BEFORE later listeners
+    // (React's root onChange) execute; bumping view state there synchronously
+    // re-rendered the HOC and React restored DOM value to stale props.value (''),
+    // swallowing every typed character (including IME composition input).
+    function scheduleSearchSync() {
+      if (disposed) return;
+      if (searchSyncTimer !== null) clearTimeout(searchSyncTimer);
+      searchSyncTimer = setTimeout(() => {
+        searchSyncTimer = null;
+        syncSearchActive();
+      }, 0);
     }
 
     // ---- Auto-pin executor state ----
@@ -1045,6 +1835,34 @@ function createClientModule(React, core) {
     let latestRawInsertWorkspaceBefore = null;
     let contextMenusFace = null;
     let latestAllCollapsedState = true;
+
+    let archiveGuard = null;
+    if (typeof archiveGuardFactory === 'function') {
+      try {
+        archiveGuard = archiveGuardFactory({
+          React,
+          ReactDOM,
+          core,
+          ctx,
+          t: (...args) => t(...args),
+          getPrefs: () => prefs,
+          updatePrefs: (patch) => {
+            prefs = { ...prefs, ...patch };
+            safeSavePrefs(prefs);
+            emitPrefsChanged();
+          },
+          subscribePrefs,
+          getWorkspaceSnapshot: () => ctx.workspaces.list.getSnapshot(),
+          archiveOneSession: (id) => ctx.workspaces.archiveSession(id),
+          onShowArchived: () => { try { latestRawActions?.setArchivedFilter('show'); } catch (_) {} },
+          extraSubscribe: viewSource.subscribe,
+          extraGetSnapshot: viewSource.getSnapshot,
+        });
+      } catch (error) {
+        console.warn('[dsh-today-focus] archive guard init skipped:', error);
+        archiveGuard = null;
+      }
+    }
 
     const viewActions = {
       setTodayOnly(value) {
@@ -1347,7 +2165,7 @@ function createClientModule(React, core) {
       try {
         const styleEl = document.createElement('style');
         styleEl.setAttribute('data-dsh-today-focus', '');
-        styleEl.textContent = PLUGIN_CSS;
+        styleEl.textContent = PLUGIN_CSS + (archiveGuard?.cssText || '');
         document.head.appendChild(styleEl);
         cleanups.push(() => { styleEl.remove(); });
       } catch (_) {}
@@ -1426,12 +2244,56 @@ function createClientModule(React, core) {
       try { addCleanup(ctx.workspaces.list.subscribe(() => scheduleReconcile())); } catch (_) {}
       try { addCleanup(ctx.sessions.list.subscribe(() => scheduleReconcile())); } catch (_) {}
 
+      // Archive-all confirmation guard on the shared workspace service funnel.
+      if (archiveGuard) {
+        try {
+          const wsService = ctx.workspaces;
+          const originalArchiveAll = wsService.archiveAllSessions;
+          const ownDescriptor = Object.getOwnPropertyDescriptor(wsService, 'archiveAllSessions');
+          const wrappedArchiveAll = function (workspaceId) {
+            return archiveGuard.interceptArchiveAll(workspaceId, originalArchiveAll, this);
+          };
+          Object.defineProperty(wsService, 'archiveAllSessions', {
+            configurable: true,
+            writable: true,
+            value: wrappedArchiveAll,
+          });
+          cleanups.push(() => {
+            try {
+              if (wsService.archiveAllSessions === wrappedArchiveAll) {
+                if (ownDescriptor) Object.defineProperty(wsService, 'archiveAllSessions', ownDescriptor);
+                else delete wsService.archiveAllSessions;
+              }
+            } catch (_) {}
+          });
+
+          cleanups.push(ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+            name: 'shell.overlay',
+            id: 'today-focus.archive-guard',
+            order: 20,
+          }, archiveGuard.OverlayComponent)));
+
+          cleanups.push(ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+            name: 'plugins.bundle.config',
+            key: 'dsh-today-focus',
+            priority: 0,
+          }, archiveGuard.SettingsCard)));
+
+          archiveGuard.reconcileToastShadow();
+          const unsubToastSlot = ctx.slots.subscribe('workspace.toast', () => archiveGuard.reconcileToastShadow());
+          cleanups.push(unsubToastSlot);
+          cleanups.push(() => { archiveGuard?.dispose(); });
+        } catch (error) {
+          console.warn('[dsh-today-focus] archive guard mount skipped:', error);
+        }
+      }
+
       const onDomEvent = (event) => {
         try {
           const target = event.target;
           if (!target || typeof target.closest !== 'function') return;
           if (target.closest('[data-sidebar-workspace-header]')) {
-            queueMicrotask(syncSearchActive);
+            scheduleSearchSync();
           }
         } catch (_) {}
       };
@@ -1448,8 +2310,7 @@ function createClientModule(React, core) {
           scheduleReconcile();
         } else if (event.key === PREFS_KEY || event.key === null) {
           prefs = safeLoadPrefs();
-          bumpView();
-          scheduleReconcile();
+          emitPrefsChanged();
         }
       };
 
@@ -1459,6 +2320,8 @@ function createClientModule(React, core) {
         document.addEventListener('click', onDomEvent, true);
         document.addEventListener('visibilitychange', onVisibility);
         cleanups.push(() => {
+          if (searchSyncTimer !== null) clearTimeout(searchSyncTimer);
+          searchSyncTimer = null;
           document.removeEventListener('input', onDomEvent, true);
           document.removeEventListener('keydown', onDomEvent, true);
           document.removeEventListener('click', onDomEvent, true);
@@ -1521,8 +2384,10 @@ function createClientModule(React, core) {
       reconcileManualOrder,
       computeFullAccountOrders,
       mergeVisibleOrderIntoFull,
+      partitionArchiveCandidates,
+      runNonPinnedArchive,
       planAutoPin,
-    });
+    }, __dtfReactDom, createArchiveGuard);
     exports.inject = api.inject;
     exports.apply = api.apply;
     return module.exports;

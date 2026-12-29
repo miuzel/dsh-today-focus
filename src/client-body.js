@@ -14,7 +14,7 @@
  *   the picker still lists every workspace while browsing stays scoped to today.
  */
 
-export function createClientModule(React, core) {
+export function createClientModule(React, core, ReactDOM, archiveGuardFactory) {
   const h = React.createElement;
   const PKG_NAME = 'dsh-today-focus';
   const NS = 'todayFocus';
@@ -41,6 +41,31 @@ export function createClientModule(React, core) {
     'menu.collapseAll': 'Collapse all workspaces',
     'menu.expandAll': 'Expand all workspaces',
     'notice.workspaceOrderLocked': 'Today view sorts by activity. Switch to All to reorder workspaces.',
+    'guard.title': 'Confirm archiving workspace sessions',
+    'guard.closeAria': 'Close dialog',
+    'guard.desc': 'Workspace "{workspace}" has {total} unarchived sessions ({pinned} pinned).',
+    'guard.optionKeepTitle': 'Archive non-pinned sessions only (recommended)',
+    'guard.optionKeepDetail': '{n} non-pinned candidates. Keeps all {kept} pinned sessions and their pins; running sessions are skipped.',
+    'guard.optionKeepEmpty': 'No non-pinned sessions to archive ({kept} pinned sessions stay visible).',
+    'guard.optionAllTitle': 'Archive all (clears all pins)',
+    'guard.optionAllDetailPin': 'Archives all {n} unarchived sessions (Host rejects batch if any are running) and clears {pinned} pins.',
+    'guard.optionAllDetailNoPin': 'Archives all {n} unarchived sessions (Host rejects batch if any are running).',
+    'guard.footnote': 'Archiving never deletes session logs or files, but restoring archives does not restore cleared pins.',
+    'guard.progress': 'Archiving… ({done} / {total})',
+    'guard.pendingAll': 'Running atomic batch archive on Host…',
+    'guard.cancel': 'Cancel',
+    'guard.viewArchived': 'Show archived',
+    'guard.doneAllWithPin': 'Archived {n} sessions and removed {pinned} pins (pins are not restored on unarchive)',
+    'guard.doneAllNoPin': 'Archived {n} sessions',
+    'guard.doneKeepClean': 'Archived {archived} non-pinned sessions; kept all {kept} pinned sessions and their pins',
+    'guard.doneKeepMixed': 'Archived {archived} non-pinned, kept {kept} pinned, skipped {skipped} active, {failed} failed',
+    'settings.summary': 'Archive guard: {guard} · Auto-pin today sessions: {pin}',
+    'settings.on': 'On',
+    'settings.off': 'Off',
+    'settings.guardTitle': 'Confirm before "Archive all sessions"',
+    'settings.guardDesc': 'Shows a confirmation dialog with a keep-pins option. Turning this off restores DSH native behavior: sessions are archived immediately and their pins are cleared.',
+    'settings.pinTitle': 'Auto-pin today\'s active sessions',
+    'settings.pinDesc': 'Pins today\'s active sessions with native Pin and releases stale auto-pins across days without touching manual pins. Turning this off releases auto-pins owned by this plugin right away.',
   };
   const UI_ZH = {
     'bar.regionAria': '今日工作区筛选',
@@ -60,6 +85,31 @@ export function createClientModule(React, core) {
     'menu.collapseAll': '全部折叠工作区',
     'menu.expandAll': '全部展开工作区',
     'notice.workspaceOrderLocked': '今日视图按活跃排序，工作区拖拽不落盘；切到「全部」可调整顺序',
+    'guard.title': '确认归档工作区内的会话',
+    'guard.closeAria': '关闭确认框',
+    'guard.desc': '工作区「{workspace}」有 {total} 个未归档会话（含 {pinned} 个置顶）。',
+    'guard.optionKeepTitle': '仅归档非置顶会话（推荐）',
+    'guard.optionKeepDetail': '{n} 个非置顶候选会话。保留全部 {kept} 个置顶会话及 Pin；正在运行的会话跳过、不归档。',
+    'guard.optionKeepEmpty': '没有可归档的非置顶会话（仍有 {kept} 个置顶会话保留显示）。',
+    'guard.optionAllTitle': '全部归档（含清除所有 Pin）',
+    'guard.optionAllDetailPin': '归档全部 {n} 个未归档会话（有运行会话则整批拒绝），并清除 {pinned} 个置顶 Pin。',
+    'guard.optionAllDetailNoPin': '归档全部 {n} 个未归档会话（有运行会话则 Host 整批拒绝）。',
+    'guard.footnote': '归档不会删除会话日志或文件；批量恢复归档后，被清除的 Pin 也不会自动还原。',
+    'guard.progress': '正在归档…（{done} / {total}）',
+    'guard.pendingAll': '正在请求 Host 执行整批归档…',
+    'guard.cancel': '取消',
+    'guard.viewArchived': '查看已归档',
+    'guard.doneAllWithPin': '已归档 {n} 个会话，同时清除了 {pinned} 个置顶标记（恢复归档不会自动还原 Pin）',
+    'guard.doneAllNoPin': '已归档 {n} 个会话',
+    'guard.doneKeepClean': '已归档 {archived} 个非置顶会话，完整保留 {kept} 个置顶会话及其 Pin',
+    'guard.doneKeepMixed': '已归档 {archived} 个非置顶会话，保留 {kept} 个置顶，跳过 {skipped} 个运行中的会话，失败 {failed} 个',
+    'settings.summary': '归档确认保护：{guard} · 自动置顶今日会话：{pin}',
+    'settings.on': '开启',
+    'settings.off': '关闭',
+    'settings.guardTitle': '「归档所有会话」确认保护',
+    'settings.guardDesc': '点击右键「归档所有会话」时先弹确认框，可选保留置顶的分支。关闭后恢复 DSH 原生行为：立即归档并清除全部置顶 Pin。',
+    'settings.pinTitle': '自动置顶今日活跃会话',
+    'settings.pinDesc': '用原生 Pin 自动置顶今日活跃会话，跨天释放非今日的自动 Pin，不动手动 Pin。关闭后立即释放本插件管理的自动 Pin。',
   };
 
   const COLLAPSE_ICON_D = 'M3.5 2.5 8 6l4.5-3.5M3.5 13.5 8 10l4.5 3.5';
@@ -115,7 +165,7 @@ export function createClientModule(React, core) {
   }
 
   function safeLoadPrefs() {
-    const defaults = { enabled: true, todayOnly: true, autoPinSessions: true, defaultCollapsed: true, maxAutoPins: core.DEFAULT_MAX_AUTO_PINS };
+    const defaults = { enabled: true, todayOnly: true, autoPinSessions: true, defaultCollapsed: true, maxAutoPins: core.DEFAULT_MAX_AUTO_PINS, archiveGuard: true };
     try {
       const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null');
       if (!raw || typeof raw !== 'object') return defaults;
@@ -124,6 +174,7 @@ export function createClientModule(React, core) {
         todayOnly: typeof raw.todayOnly === 'boolean' ? raw.todayOnly : defaults.todayOnly,
         autoPinSessions: typeof raw.autoPinSessions === 'boolean' ? raw.autoPinSessions : defaults.autoPinSessions,
         defaultCollapsed: typeof raw.defaultCollapsed === 'boolean' ? raw.defaultCollapsed : defaults.defaultCollapsed,
+        archiveGuard: typeof raw.archiveGuard === 'boolean' ? raw.archiveGuard : defaults.archiveGuard,
         maxAutoPins: Number.isInteger(raw.maxAutoPins) && raw.maxAutoPins >= 0
           ? Math.min(raw.maxAutoPins, 500)
           : defaults.maxAutoPins,
@@ -334,9 +385,20 @@ export function createClientModule(React, core) {
     try { t = ctx.locale.bind(NS); } catch (_) {}
 
     let prefs = safeLoadPrefs();
+    const prefsListeners = new Set();
+    function subscribePrefs(fn) {
+      prefsListeners.add(fn);
+      return () => { prefsListeners.delete(fn); };
+    }
+    function emitPrefsChanged() {
+      for (const fn of [...prefsListeners]) { try { fn(); } catch (_) {} }
+      bumpView();
+      scheduleReconcile();
+    }
     let todayOnlyOverride = null;
     let manualExpansion = {};
     let searchActive = false;
+    let searchSyncTimer = null;
     let dayClock = { dayStart: core.startOfLocalDay(Date.now()), todayKey: core.localDayKey(Date.now()) };
 
     // Integer-version observable for our in-memory view state (stable getSnapshot).
@@ -371,6 +433,21 @@ export function createClientModule(React, core) {
         searchActive = next;
         bumpView();
       }
+    }
+
+    // Run AFTER the current event finishes dispatching and React's onChange has
+    // committed `query`. A microtask queued in our capture-phase input listener
+    // runs at the post-listener microtask checkpoint BEFORE later listeners
+    // (React's root onChange) execute; bumping view state there synchronously
+    // re-rendered the HOC and React restored DOM value to stale props.value (''),
+    // swallowing every typed character (including IME composition input).
+    function scheduleSearchSync() {
+      if (disposed) return;
+      if (searchSyncTimer !== null) clearTimeout(searchSyncTimer);
+      searchSyncTimer = setTimeout(() => {
+        searchSyncTimer = null;
+        syncSearchActive();
+      }, 0);
     }
 
     // ---- Auto-pin executor state ----
@@ -522,6 +599,34 @@ export function createClientModule(React, core) {
     let latestRawInsertWorkspaceBefore = null;
     let contextMenusFace = null;
     let latestAllCollapsedState = true;
+
+    let archiveGuard = null;
+    if (typeof archiveGuardFactory === 'function') {
+      try {
+        archiveGuard = archiveGuardFactory({
+          React,
+          ReactDOM,
+          core,
+          ctx,
+          t: (...args) => t(...args),
+          getPrefs: () => prefs,
+          updatePrefs: (patch) => {
+            prefs = { ...prefs, ...patch };
+            safeSavePrefs(prefs);
+            emitPrefsChanged();
+          },
+          subscribePrefs,
+          getWorkspaceSnapshot: () => ctx.workspaces.list.getSnapshot(),
+          archiveOneSession: (id) => ctx.workspaces.archiveSession(id),
+          onShowArchived: () => { try { latestRawActions?.setArchivedFilter('show'); } catch (_) {} },
+          extraSubscribe: viewSource.subscribe,
+          extraGetSnapshot: viewSource.getSnapshot,
+        });
+      } catch (error) {
+        console.warn('[dsh-today-focus] archive guard init skipped:', error);
+        archiveGuard = null;
+      }
+    }
 
     const viewActions = {
       setTodayOnly(value) {
@@ -824,7 +929,7 @@ export function createClientModule(React, core) {
       try {
         const styleEl = document.createElement('style');
         styleEl.setAttribute('data-dsh-today-focus', '');
-        styleEl.textContent = PLUGIN_CSS;
+        styleEl.textContent = PLUGIN_CSS + (archiveGuard?.cssText || '');
         document.head.appendChild(styleEl);
         cleanups.push(() => { styleEl.remove(); });
       } catch (_) {}
@@ -903,12 +1008,56 @@ export function createClientModule(React, core) {
       try { addCleanup(ctx.workspaces.list.subscribe(() => scheduleReconcile())); } catch (_) {}
       try { addCleanup(ctx.sessions.list.subscribe(() => scheduleReconcile())); } catch (_) {}
 
+      // Archive-all confirmation guard on the shared workspace service funnel.
+      if (archiveGuard) {
+        try {
+          const wsService = ctx.workspaces;
+          const originalArchiveAll = wsService.archiveAllSessions;
+          const ownDescriptor = Object.getOwnPropertyDescriptor(wsService, 'archiveAllSessions');
+          const wrappedArchiveAll = function (workspaceId) {
+            return archiveGuard.interceptArchiveAll(workspaceId, originalArchiveAll, this);
+          };
+          Object.defineProperty(wsService, 'archiveAllSessions', {
+            configurable: true,
+            writable: true,
+            value: wrappedArchiveAll,
+          });
+          cleanups.push(() => {
+            try {
+              if (wsService.archiveAllSessions === wrappedArchiveAll) {
+                if (ownDescriptor) Object.defineProperty(wsService, 'archiveAllSessions', ownDescriptor);
+                else delete wsService.archiveAllSessions;
+              }
+            } catch (_) {}
+          });
+
+          cleanups.push(ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+            name: 'shell.overlay',
+            id: 'today-focus.archive-guard',
+            order: 20,
+          }, archiveGuard.OverlayComponent)));
+
+          cleanups.push(ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+            name: 'plugins.bundle.config',
+            key: 'dsh-today-focus',
+            priority: 0,
+          }, archiveGuard.SettingsCard)));
+
+          archiveGuard.reconcileToastShadow();
+          const unsubToastSlot = ctx.slots.subscribe('workspace.toast', () => archiveGuard.reconcileToastShadow());
+          cleanups.push(unsubToastSlot);
+          cleanups.push(() => { archiveGuard?.dispose(); });
+        } catch (error) {
+          console.warn('[dsh-today-focus] archive guard mount skipped:', error);
+        }
+      }
+
       const onDomEvent = (event) => {
         try {
           const target = event.target;
           if (!target || typeof target.closest !== 'function') return;
           if (target.closest('[data-sidebar-workspace-header]')) {
-            queueMicrotask(syncSearchActive);
+            scheduleSearchSync();
           }
         } catch (_) {}
       };
@@ -925,8 +1074,7 @@ export function createClientModule(React, core) {
           scheduleReconcile();
         } else if (event.key === PREFS_KEY || event.key === null) {
           prefs = safeLoadPrefs();
-          bumpView();
-          scheduleReconcile();
+          emitPrefsChanged();
         }
       };
 
@@ -936,6 +1084,8 @@ export function createClientModule(React, core) {
         document.addEventListener('click', onDomEvent, true);
         document.addEventListener('visibilitychange', onVisibility);
         cleanups.push(() => {
+          if (searchSyncTimer !== null) clearTimeout(searchSyncTimer);
+          searchSyncTimer = null;
           document.removeEventListener('input', onDomEvent, true);
           document.removeEventListener('keydown', onDomEvent, true);
           document.removeEventListener('click', onDomEvent, true);

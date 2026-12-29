@@ -3,7 +3,7 @@
 [English](README.md) | 中文
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![DSH: 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-4176e6.svg)
+![DSH: 0.3.0-rc.4 / 0.4.0-rc.1](https://img.shields.io/badge/DSH-0.3.0--rc.4%20%7C%200.4.0--rc.1-4176e6.svg)
 
 `dsh-today-focus` 是一个给 DeepSeek Harness Web 侧边栏减负的浏览器端插件。当你注册的工作区有几十个时，默认侧边栏会把大部分高度花在今天根本不用打开的旧分组上。这个插件在官方 `ui-workspace` 浏览器组件外面加了一层视图投影（HOC），让所有分组默认折叠、默认只显示今天有活动的工作区，并把今天有活动的会话用 DSH 原生 Pin 排到前面。
 
@@ -18,12 +18,13 @@
 - **「今日 / 全部」一键切换范围**：工具条上的分段开关可以把列表切到「今天有活动的工作区 + 当前打开会话所在工作区」，并按最近活跃时间排在前面；切到「全部」则显示全部工作区，并恢复原生 Host 顺序。非今日工作区只是临时在视图里隐藏，不会被归档。
 - **今日活跃会话自动原生 Pin**：插件调用官方 `ctx.workspaces.pinSession` 给今天活跃的会话加上原生 Pin。在工作区或工作区树模式下，置顶会话排在各自分组最上面；在单列表模式下排在整个列表最前面。插件会记录哪些 Pin 是它自己加的，绝不碰你手动 Pin 的会话，具体规则见下文「自动 Pin 规则」。
 - **搜索和归档筛选优先**：在侧边栏搜索框输入文字时，插件会自动切到全量会话和全量工作区索引去搜索；把原生归档筛选切到「显示已归档」或「仅看已归档」时，今日过滤也会自动让位，保证原生归档浏览不受干扰。
+- **「归档所有会话」确认保护**：DSH 自带的这个右键菜单项原本不弹确认、点了就全部归档并清掉置顶标记。插件拦截它并先弹确认框，默认推荐「仅归档非置顶会话」的分支，完整保留置顶和 Pin；不想用时在「插件」页本插件的设置卡里关掉开关即可。
 
 ## 兼容性
 
 | 项目 | 支持或已验证的情况 |
 | --- | --- |
-| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4`，已在 `0.3.0-rc.4` 真实页面上完成验证 |
+| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4 \|\| ^0.4.0-rc.1`（已在 `0.3.0-rc.4` 真实页面运行验证；并对照 `0.4.0-rc.1` 升级指南、打包源码及 `dsh-app-boot` 原版兼容性判定函数完成核验） |
 | Node.js（仅本地构建和跑测试时需要） | `engines.node: >=22`（开发环境为 Node `v26.13.1`）。从 GitHub 或 `.tgz` 安装时直接使用仓库里已经构建好的 `client.js`，不需要在本地执行构建 |
 | 分组模式 | `workspace`（按工作区）、`workspace-tree`（按工作区树）、`flat`（单列表） |
 | 共存插件 | 已在真实页面上与 `dsh-session-manager@0.8.2` 同时运行验证。后者通过包装 `workspaces.list` 快照来隐藏已归档工作区，本插件在组件边界做 HOC 投影，两者不会互相覆盖 `getSnapshot` 或 `subscribe` |
@@ -49,7 +50,7 @@ dsh plugin --profile web add github:miuzel/dsh-today-focus
 
 ### 方式二：从 Release 的 `.tgz` 安装
 
-到 [GitHub Releases](https://github.com/miuzel/dsh-today-focus/releases) 页面下载 `dsh-today-focus-0.1.2.tgz`，然后在 **插件** → **添加插件** 里选择本地文件或填入 `.tgz` 路径。也可以在 profile 中按 `file:` 形式引用这个压缩包的本地路径，或者使用你所用 DSH 版本支持的 `dsh plugin` 文件安装参数。
+到 [GitHub Releases](https://github.com/miuzel/dsh-today-focus/releases) 页面下载 `dsh-today-focus-0.1.3.tgz`（或最新的 Release 资产），然后在 **插件** → **添加插件** 里选择本地文件或填入 `.tgz` 路径。也可以在 profile 中按 `file:` 形式引用这个压缩包的本地路径，或者使用你所用 DSH 版本支持的 `dsh plugin` 文件安装参数。
 
 ### 方式三：本地目录开发调试
 
@@ -148,11 +149,45 @@ npm run check
 2. 如果你想让某条自动 Pin 的会话永久保留，最稳妥的办法是在它的行菜单里**先取消 Pin、再手动 Pin 一次**。插件会识别到这次手动重 Pin 并把它算作你的手动 Pin，以后不再动它。或者等它在某个不活跃的日子自动取消后，再由你手动 Pin。
 3. 直接停用或卸载插件**不会批量撤销**已经写在 Host 上的原生 Pin，只会把插件代码干净停掉，已经 Pin 上的会话会作为普通原生 Pin 留着，直到你自己取消。如果你希望在停用前先让插件撤回它加上的 Pin，可以在 `dsh.today-focus.prefs.v1` 里把 `autoPinSessions` 改成 `false`（或把 `enabled` 改成 `false`）并刷新页面，规划器的关闭分支会把 `autoPinned` 里的会话撤掉而不碰手动 Pin。
 
+## 「归档所有会话」确认保护
+
+DSH 官方自带的「归档所有会话」菜单项（`ui-workspace` 里 `order: 250` 的注册项）存在几个体验上的坑：它**不弹确认框**、点了就立即执行；Host 在归档时会把这批会话从 `pinnedSessionIds` 里全部删掉（置顶和归档互斥，事后恢复归档也不会还原 Pin）；而且它弹出的提示只有数量、**没有撤销按钮**。它唯一的保护是整批拒绝：只要候选会话里有正在运行的工作，Host 就一个都不归档。
+
+本插件在浏览器客户端的统一入口 `ctx.workspaces.archiveAllSessions` 外面包了一层拦截（原生菜单调用的 `uiWorkspace.archiveAllSessions` 内部也是调用它）。拦截只发生在当前页面的方法引用上，不改 DSH 文件，停用插件就会把原方法引用原样还回去。
+
+### 弹窗里有什么
+
+- 标题和正文会显示目标工作区名称、当前未归档的候选会话数 `total`，以及其中带原生置顶的会话数 `pinned`。候选口径与 Host 完全一致（只看 `!archivedSet.has(id)`）。
+- **选项 ①：「仅归档非置顶会话（推荐）」**（淡蓝色强调卡片）：
+  - 只对**非置顶**的未归档会话逐个调用 `ctx.workspaces.archiveSession`，按顺序串行执行。
+  - **从不把置顶会话传给 `archiveSession`**，所以所有置顶会话和它们的 Pin 都保持原样。
+  - 遇到正在运行工作的会话（`workspace/session-active` 或 `workspace/sessions-active`）时只**跳过这一项**，不会中断后面的会话；其他单会话错误会记录下来并计入摘要提示里的失败数。
+  - 执行过程中显示进度文字（「正在归档…（done / total）」）。
+  - 如果非置顶会话数为 0，这个按钮会禁用，并说明仍有多少个置顶会话保留显示。
+- **选项 ②：「全部归档（含清除所有 Pin）」**（普通描边或淡红描边卡片；如果有置顶会被清掉，标题用错误色 token 标出）：
+  - 调用**未经包装的原生** `archiveAllSessions`，完整保留 Host「有活动就整批拒绝」的原子语义。
+  - 成功后弹出一条摘要提示写明归档数和清除的置顶数；被 Host 拒绝或执行出错时弹窗不会关，而是在框内显示 `role="alert"` 错误文本，你可以改选选项 ① 或点取消。
+- **底部说明**：明确写着归档不会删会话记录和文件，但批量取消归档后不会自动恢复被清掉的 Pin。
+
+### 摘要提示、取消行为与恢复入口
+
+- 执行完成只弹**一条**摘要提示，外观直接复用 DSH 自己的 `workspace.toast.content` 组件（显示 6.5 秒；清除了 Pin 或有跳过/失败时用警示样式）。只要归档数大于 0，提示上就带一个「**查看已归档**」按钮，点一下会把原生归档筛选切到「显示已归档」，方便你马上查看或恢复会话。
+- 为了不让 `ui-workspace` 的菜单回调再弹一条重复的「已归档 N 个会话」提示，插件在 `workspace.toast` 这个键值插槽上用**不同优先级的透明覆盖**注册了一个同 `key` 条目（`priority: -10`，原生为 `0`，并把原生 `store` 句柄、`locale` 命名空间和 `inject` 工厂原样传下去）。不属于本次处理的提示会原样交给原生 `ArchiveToastEntry` 渲染；属于本次处理的提示（由一次性标记触发，标记带 1.5 秒自动复位）以及 `count: 0` 的提示则不渲染，并调用 `dismissToast()` 把状态清掉。
+- **点「取消」、按 `Escape`、点右上角关闭按钮或点遮罩层**都会把返回给调用方的 Promise 用 `[]` 解决。由于数量是 0、原生也不会为 0 个 id 发出 `workspace/sessions-archived` 事件，所以界面上不会出现「已归档 0 个会话」的提示，归档数据也完全不变。初始键盘焦点落在「**取消**」按钮上（`data-modal-autofocus`），弹窗容器本身忽略裸按 `Enter`，`Escape` 关闭、`Tab` 焦点循环和关闭后的焦点归还行为参照 `ui-primitives` 的弹窗层实现（`role="dialog"`、`aria-modal="true"`）。
+- **弹窗开着时插件被停用或卸载**：等待中的调用方 Promise 会立刻以 `[]` 结束，不会一直挂着；阴影覆盖和浮层注册全部注销，`ctx.workspaces.archiveAllSessions` 也恢复成原来的属性描述符。
+
+### 在插件设置卡里开关功能
+
+- 打开「**插件**」管理页，选中本插件卡片 `dsh-today-focus`（按包名搜索即可找到），里面会出现本插件的设置卡（通过官方 **`plugins.bundle.config`** 插槽注册，`key` 为 `dsh-today-focus`，同时支持 `view: 'summary'` 一行摘要和 `view: 'page'` 设置表单）。在 DSH `0.4.0-rc.1` 中它显示在详情页的「设置」区域；在 `0.3.0-rc.4` 中它显示在简介和行配置之间。
+- 设置卡里有**两个常驻开关**（默认都是**开启**），改动立即写入 `dsh.today-focus.prefs.v1` 并通过 `storage` 事件同步到其它标签页。确认弹窗里**故意不放勾选框**，避免手快关掉保护后找不到地方再打开：
+  1. **`archiveGuard`**（「『归档所有会话』确认保护」）：开关说明里明确写着，关掉后会恢复 DSH 原生行为（立即批量归档并清除全部置顶 Pin）。重新打开开关，确认弹窗马上恢复。
+  2. **`autoPinSessions`**（「自动置顶今日活跃会话」）：关掉它会立刻触发一次重算，**释放所有由本插件管理的自动 Pin**（你手动 Pin 的会话绝不动）；重新打开则恢复自动置顶。
+
 ## 存储位置与隐私边界
 
 | 存储位置 | 键名 / 字段 | 存了什么 |
 | --- | --- | --- |
-| 浏览器 `localStorage` | `dsh.today-focus.prefs.v1` | 可选的基础默认值，页面加载时读取：`enabled`（默认 true）、`todayOnly`（默认 true，作为新页面加载时的初始默认）、`autoPinSessions`（默认 true）、`defaultCollapsed`（默认 true）、`maxAutoPins`（整数，默认 50，加载时限制在 0–500）。日常点击「今日 / 全部」不会写这个键。 |
+| 浏览器 `localStorage` | `dsh.today-focus.prefs.v1` | 可选的基础默认值，页面加载时读取：`enabled`（默认 true）、`todayOnly`（默认 true，作为新页面加载时的初始默认）、`autoPinSessions`（默认 true）、`defaultCollapsed`（默认 true）、`archiveGuard`（默认 true，控制是否拦截 `archiveAllSessions` 并弹确认框）、`maxAutoPins`（整数，默认 50，加载时限制在 0–500）。日常点击「今日 / 全部」不会写这个键。 |
 | 浏览器 `localStorage` | `dsh.today-focus.autopin.v1` | JSON 格式的 `{ version: 1, autoPinned, manualUnpin }` 归属与当日防重账本。 |
 | DSH Host 工作区注册表 | `pinnedSessionIds`（及原生 Pin 顺序） | 只通过官方 `workspaces.pinSession` / `unpinSession` 修改，与你手动 Pin 共用，由 DSH 自己持久化。 |
 | 仅页面内存（不落盘） | `manualExpansion`、`todayOnlyOverride`、失败冷却时间戳 | 当前这次页面加载的视图状态。刷新后全部重置；手动展开覆盖和 `todayOnlyOverride` 在跨零点时也会重置。 |
@@ -179,7 +214,8 @@ dsh-today-focus/
 ├── index.js                 # 空实现的 Host 半（所有逻辑都在浏览器端）
 ├── client.js                # 预构建的自包含 ModuleLoader 包（id 等于包名）
 ├── src/
-│   ├── core.js              # 纯函数领域逻辑（日期边界、视图投影、顺序合并、Pin 规划器）
+│   ├── core.js              # 纯函数领域逻辑（日期边界、视图投影、顺序合并、Pin 与归档规划）
+│   ├── archive-guard.js     # 归档确认弹窗、弹窗层行为、拦截控制器与提示遮蔽
 │   └── client-body.js       # createClientModule(React, core)：HOC、工具条、右键菜单、自动 Pin 执行器
 ├── scripts/
 │   └── build-client.mjs     # 零依赖打包脚本：把 core 和 client body 拼进 ModuleLoader 工厂函数
@@ -198,7 +234,7 @@ dsh-today-focus/
 
 ```sh
 npm run build   # 从 src/core.js 和 src/client-body.js 重新生成 client.js
-npm test        # 运行 19 项 node:test 测试
+npm test        # 运行 26 项 node:test 测试
 npm run check   # 先跑 node --check 语法检查，再跑完整测试
 ```
 
@@ -214,7 +250,7 @@ npm run check   # 先跑 node --check 语法检查，再跑完整测试
 - 这条 28px 工具条位于工作区列表上方普通文档流里，不是吸顶元素。展开很多分组或者切到「全部」往下滚很远后，想点开关需要滚回顶部，或者直接右键任意工作区用底部菜单项操作。
 - 状态文案里的数字 N 统计的是当前渲染的顶层分组标题行数（含存在时的「未分组」行）；在工作区树模式下，折叠父级里未显示的子组不会算进 N。
 - 当前会话所在的工作区默认也是以**折叠的外壳行**保留，不会为了显示当前会话而破坏默认全折叠；点开该组、点全部展开或通过搜索打开都能展开看到它的会话行。
-- `engines.dsh` 只声明了已实测的版本线 `^0.3.0-rc.4`。在这个范围之外的新版本未经实测前，插件不会声称兼容，安装器也会按版本范围把关。
+- `engines.dsh` 只声明了已核验的版本线 `^0.3.0-rc.4 || ^0.4.0-rc.1`（覆盖 `0.3.0-rc.4` 及以上和 `0.4.0-rc.1` 及以上的预发布版与正式版）。`0.4.0-alpha.*` 和 `0.5.0` 未做核验，刻意排除在范围外，安装器会按版本范围把关。
 
 ## 许可证
 

@@ -393,3 +393,44 @@ test('computeFullAccountOrders includes hidden accounts & members; mergeVisibleO
   assert.ok(fullManual['w-visible'].includes('H2') && fullManual['w-visible'].includes('H1') && fullManual['w-visible'].includes('C'));
   assert.ok(Object.hasOwn(fullManual, FLAT_SESSION_ORDER_KEY) && Object.hasOwn(fullManual, ''));
 });
+
+import { partitionArchiveCandidates, runNonPinnedArchive } from "../src/core.js";
+
+test("partitionArchiveCandidates excludes archived, dedupes, and splits pinned vs non-pinned", () => {
+  const wsItem = { workspaceId: "w", sessionIds: ["a", "b", "a", "c", "d", "arch"] };
+  const out = partitionArchiveCandidates(wsItem, ["arch"], ["b", "d", "arch"]);
+  assert.deepEqual(out.unarchivedIds, ["a", "b", "c", "d"]);
+  assert.deepEqual(out.nonPinnedIds, ["a", "c"]);
+  assert.deepEqual(out.pinnedIds, ["b", "d"]);
+  assert.equal(out.totalCount, 4);
+  assert.equal(out.nonPinnedCount, 2);
+  assert.equal(out.pinnedCount, 2);
+  assert.deepEqual(partitionArchiveCandidates(null, [], []).totalCount, 0);
+});
+
+test("runNonPinnedArchive runs sequentially, separates active refusals from other failures, reports progress and never touches input", async () => {
+  const input = ["ok1", "active", "fail", "ok2"];
+  const copy = [...input];
+  const seenOrder = [];
+  let concurrent = 0;
+  const result = await runNonPinnedArchive(input, async (id) => {
+    concurrent += 1;
+    assert.equal(concurrent, 1, "must be strictly sequential");
+    seenOrder.push(id);
+    await new Promise(r => setTimeout(r, 5));
+    concurrent -= 1;
+    if (id === "active") throw Object.assign(new Error("busy"), { rpcError: { code: "workspace/session-active" } });
+    if (id === "fail") throw new Error("network");
+    return "ok";
+  });
+  assert.deepEqual(seenOrder, input);
+  assert.deepEqual(input, copy, "input not mutated");
+  assert.deepEqual(result, {
+    archivedIds: ["ok1", "ok2"],
+    skippedActiveIds: ["active"],
+    failedIds: ["fail"],
+  });
+  const progress = [];
+  await runNonPinnedArchive(["x", "y"], async () => {}, (d, t) => progress.push([d, t]));
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+});

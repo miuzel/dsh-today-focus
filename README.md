@@ -3,7 +3,7 @@
 English | [中文](README.zh.md)
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![DSH: 0.3.0-rc.4](https://img.shields.io/badge/DSH-0.3.0--rc.4-4176e6.svg)
+![DSH: 0.3.0-rc.4 / 0.4.0-rc.1](https://img.shields.io/badge/DSH-0.3.0--rc.4%20%7C%200.4.0--rc.1-4176e6.svg)
 
 A browser-side sidebar plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) that keeps a large workspace list manageable. When you have dozens of registered workspaces, the default sidebar spends most of its height on folders you are not working in today. `dsh-today-focus` projects the official `ui-workspace` browser so that groups start collapsed, only today's active workspaces (plus the current session's workspace) appear by default, and today's active sessions get pinned with native DSH Pin.
 
@@ -18,12 +18,13 @@ Everything happens in the browser through a component wrapper (`HOC`) around the
 - **Today-only workspace scope with one-click All**: the toolbar's `Today` / `All` segmented switch scopes the list to workspaces that had activity today plus the workspace of the currently open session. Active workspaces sort by their most recent activity first; the non-today workspaces are view-hidden only. Switching to `All` shows every workspace in the original Host order.
 - **Automatic native Pin for today's active sessions**: the plugin calls `ctx.workspaces.pinSession` for sessions active today. Because native Pin is used, pinned sessions lead their own group in grouped/tree modes and lead the entire list in `flat` mode. An ownership ledger distinguishes pins created by the plugin from pins you placed yourself (see [Auto-pin rules](#auto-pin-rules)).
 - **Search and archive filters take precedence**: typing in the sidebar search box temporarily switches to the full session and workspace index. Switching native archive visibility to show or show-only archived sessions temporarily bypasses the Today filter so native archive browsing stays intact.
+- **Confirmation guard for "Archive all sessions"**: intercepts DSH's built-in, zero-confirmation "Archive all sessions" action and asks first. The dialog offers a default **Archive non-pinned sessions only** branch that preserves all pinned sessions and their pins, alongside an explicit all-inclusive branch. Toggle it from the plugin's own settings card on the **Plugins** page.
 
 ## Compatibility
 
 | Item | Supported / tested value |
 | --- | --- |
-| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4` (verified live on `0.3.0-rc.4`) |
+| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4 \|\| ^0.4.0-rc.1` (verified live on `0.3.0-rc.4`; interfaces, upgrade guides, and `dsh-app-boot` `evaluatePluginCompatibility` verified on `0.4.0-rc.1`) |
 | Node.js (build and tests only) | `engines.node: >=22` (developed and tested on Node `v26.13.1`); installing from GitHub or `.tgz` uses the prebuilt `client.js` and requires no build step |
 | Grouping modes | `workspace` (按工作区), `workspace-tree` (按工作区树), `flat` (单列表) |
 | Coexisting plugins | Verified live alongside `dsh-session-manager@0.8.2` (its `workspaces.list` snapshot wrapper and this plugin's HOC projection do not overwrite each other) |
@@ -49,7 +50,7 @@ dsh plugin --profile web add github:miuzel/dsh-today-focus
 
 ### 2. From a release tarball (`.tgz`)
 
-Download `dsh-today-focus-0.1.2.tgz` from the [GitHub Releases](https://github.com/miuzel/dsh-today-focus/releases) page, then install it through **Plugins** → **Add plugin** (local file / tarball path), or reference its local path as a `file:` dependency for your profile. You can also pass the downloaded `.tgz` to `dsh plugin` using the file spec supported by your DSH version.
+Download `dsh-today-focus-0.1.3.tgz` (or the latest release asset) from the [GitHub Releases](https://github.com/miuzel/dsh-today-focus/releases) page, then install it through **Plugins** → **Add plugin** (local file / tarball path), or reference its local path as a `file:` dependency for your profile. You can also pass the downloaded `.tgz` to `dsh plugin` using the file spec supported by your DSH version.
 
 ### 3. Local development link
 
@@ -148,11 +149,45 @@ Plugin bookkeeping is stored in `localStorage` under `dsh.today-focus.autopin.v1
 - To keep a session pinned permanently, unpin it once and then pin it again manually from its row menu. The plugin recognizes the manual re-pin as user ownership and never removes it again. (Alternatively, let it drop its auto-pin on a non-active day and pin it manually.)
 - Disabling or uninstalling the plugin does **not** bulk-unpin pins that are already on the Host; it stops the plugin's code cleanly. Existing pins remain as ordinary native pins until you unpin them. If you want the plugin to release its auto-pins before stopping it, set `"autoPinSessions": false` (or `"enabled": false`) in `dsh.today-focus.prefs.v1` and reload the page — the planner's off-branch unpins owned entries while leaving manual pins untouched.
 
+## Archive-all confirmation guard
+
+DSH's built-in **Archive all sessions** context-menu item (`ui-workspace`, `order: 250`) runs with **no confirmation dialog**, clears `pinnedSessionIds` for every archived session on the Host (pins are mutually exclusive with archival, so unarchiving does not restore them), and shows a **count-only toast with no Undo button**. Its only built-in safeguard is atomic refusal: if any candidate session has active work, the whole call is rejected.
+
+This plugin intercepts that action at its shared client funnel — `ctx.workspaces.archiveAllSessions` (also called by `uiWorkspace.archiveAllSessions`, which is what the built-in menu item invokes) — and opens a DSH-themed modal dialog instead. It works at runtime without editing DSH files, and disabling the plugin restores the original method reference.
+
+### What the dialog shows
+
+- The workspace's display title, the number of unarchived candidate sessions (`total`), and how many of them carry a native pin (`pinned`), matching the Host's own candidate filter (`!archivedSet.has(id)`).
+- **Option ① — Archive non-pinned sessions only (recommended)** (soft blue accent card):
+  - Archives only the **non-pinned** unarchived sessions, sequentially, through `ctx.workspaces.archiveSession`.
+  - Never calls `archiveSession` on pinned sessions, so **every pinned session and its pin stays untouched**.
+  - Sessions with active work (`workspace/session-active` / `workspace/sessions-active`) are **skipped** rather than aborting the whole batch; other per-session errors are collected and reported in the summary count.
+  - Shows live progress (`Archiving… (done / total)`) while running.
+  - If there are 0 non-pinned sessions, this option is disabled and explains how many pinned sessions remain.
+- **Option ② — Archive all (clears all pins)** (neutral or soft error-outlined card; its title turns to the error color token when pinned sessions would lose their pins):
+  - Calls the **original native** `archiveAllSessions`, preserving Host's atomic active-work refusal.
+  - On success, a summary toast states how many sessions were archived and how many pins were removed. On Host refusal or failure, the dialog stays open with an inline `role="alert"` message so you can switch to option ① or cancel.
+- **Shared footnote**: states plainly that logs and files are not deleted, but restoring archives does not restore cleared pins.
+
+### Summary toast, cancel semantics, and recovery entry
+
+- Completed runs render **one** summary toast through DSH's native `workspace.toast.content` factory (`holdMs: 6500`, warning tone when pins were removed or sessions were skipped/failed). When at least one session was archived, the toast includes a **Show archived** action button that switches the native archive filter to `show` so you can review or unarchive rows immediately.
+- To prevent `ui-workspace`'s menu callback from also rendering its native count-only toast, the plugin registers a **transparent priority shadow** on the `workspace.toast` keyed slot (`key: 'workspaceSessionsArchived'`, `priority: -10` vs native `0`, forwarding the original store handle, locale namespace, and `inject` factory). Non-handled notices delegate straight to the original `ArchiveToastEntry` component unchanged; handled runs (armed by a one-shot flag with a 1.5s auto-reset) and `count: 0` notices render nothing and call `dismissToast()`.
+- **Cancel, `Escape`, close button, or mask click** settles the returned promise with `[]`. Because `count` is `0` and no `workspace/sessions-archived` event is emitted for empty lists, no "archived 0 sessions" toast and no archive change occur. Initial keyboard focus lands on **Cancel** (`data-modal-autofocus`), bare `Enter` on the dialog container is ignored, and Escape, Tab focus cycling, and focus restoration on close follow `ui-primitives`'s modal-layer behavior (`role="dialog"`, `aria-modal="true"`).
+- **Plugin teardown while open**: if the plugin is disabled or disposed while the dialog is open, pending callers' promises are settled with `[]` (never left hanging), all shadow/overlay registrations are disposed, and `ctx.workspaces.archiveAllSessions` is restored to its original descriptor.
+
+### Turning switches on or off in the Plugins settings card
+
+- Open **Plugins** (`dsh-client-ui-plugin-manager`) and select this plugin's bundle (**Today workspace focus / `dsh-today-focus`**). Its own settings card renders via the official **`plugins.bundle.config`** slot (`key: 'dsh-today-focus'`, handling both `view: 'summary'` one-line status and `view: 'page'` form). On DSH `0.4.0-rc.1` it appears in the detail page's settings section; on `0.3.0-rc.4` it renders between the description and rows.
+- The card has **two persistent switches** (default **on**), saved immediately to `dsh.today-focus.prefs.v1` and synced across tabs via `storage` events — there is **no checkbox inside the confirmation dialog**, so you can never accidentally turn off pin protection without a visible UI place to turn it back on:
+  1. **`archiveGuard`** ("Confirm before 'Archive all sessions'"): its description explicitly warns that turning it off restores DSH native behavior (immediate batch archiving and clearing all pins). Setting it back to on immediately re-enables the dialog.
+  2. **`autoPinSessions`** ("Auto-pin today's active sessions"): turning it off triggers the reconcile loop right away to **release all auto-pins owned by this plugin** (manual pins are never touched). Turning it back on resumes safe automatic pinning.
+
 ## Stored data and privacy
 
 | Location | Key / field | What is stored |
 | --- | --- | --- |
-| Browser `localStorage` | `dsh.today-focus.prefs.v1` | Optional base defaults read on load: `enabled` (true), `todayOnly` (true — initial default for new page loads), `autoPinSessions` (true), `defaultCollapsed` (true), `maxAutoPins` (integer, default 50, clamped to 0–500). Everyday `Today`/`All` clicks do not write this key. |
+| Browser `localStorage` | `dsh.today-focus.prefs.v1` | Optional base defaults read on load: `enabled` (true), `todayOnly` (true — initial default for new page loads), `autoPinSessions` (true), `defaultCollapsed` (true), `archiveGuard` (true — confirmation dialog for `archiveAllSessions`), `maxAutoPins` (integer, default 50, clamped to 0–500). Everyday `Today`/`All` clicks do not write this key. |
 | Browser `localStorage` | `dsh.today-focus.autopin.v1` | JSON `{ version: 1, autoPinned, manualUnpin }` ledger for ownership and same-day unpin suppression. |
 | DSH Host workspace registry | `pinnedSessionIds` (and native pin order) | Updated only through the official `workspaces.pinSession` / `unpinSession` APIs, shared with manual pins and persisted by DSH itself. |
 | Page memory (not persisted) | `manualExpansion`, `todayOnlyOverride`, `manualUnpin` cooldown timestamps, watermarks | Live view state for the current page load. Reset on reload (manual choices and Today override also reset at midnight). |
@@ -179,7 +214,8 @@ dsh-today-focus/
 ├── index.js                 # No-op Host half (all behavior is browser-side)
 ├── client.js                # Prebuilt, self-contained ModuleLoader bundle (id == package name)
 ├── src/
-│   ├── core.js              # Pure deterministic domain logic (date math, projections, order merge, pin planner)
+│   ├── core.js              # Pure deterministic domain logic (date math, projections, order merge, pin & archive planning)
+│   ├── archive-guard.js     # Archive-all confirmation modal, modal layer, guard controller, toast shadow
 │   └── client-body.js       # createClientModule(React, core): HOC, toolbar, context menu, auto-pin executor
 ├── scripts/
 │   └── build-client.mjs     # Zero-dependency bundler: inlines core + client body into ModuleLoader factory
@@ -198,7 +234,7 @@ Commands (zero `npm install` needed; all scripts use only Node built-ins):
 
 ```sh
 npm run build   # Regenerate client.js from src/core.js and src/client-body.js
-npm test        # Run the 19 node:test test cases
+npm test        # Run the 26 node:test test cases
 npm run check   # node --check syntax checks + full test run
 ```
 
@@ -214,7 +250,7 @@ Design choices that keep the plugin reversible and compatible with other sidebar
 - The slim 28px bar sits above the workspace section in normal flow rather than being sticky, so if you expand many groups or scroll deep into `All`, you scroll back up to click it (or use the workspace context-menu items at any time).
 - The status count `{n}` in `Active today · {n}` counts currently rendered top-level group headers (including an Ungrouped header when present); nested child rows under collapsed tree ancestors are not counted in `{n}`.
 - Current-session workspace is kept as a **collapsed** folder header by default (so your default-collapsed rule still holds); its row is revealed when you expand it, click Expand all, or open it via search.
-- `engines.dsh` is intentionally declared only for the tested `0.3.0-rc.4` line (`^0.3.0-rc.4`). Newer minor/pre-release lines outside that range are not claimed until verified.
+- `engines.dsh` is intentionally bounded to `^0.3.0-rc.4 || ^0.4.0-rc.1` (`0.3.0-rc.4`+ and `0.4.0-rc.1`+ prereleases/stables). `0.4.0-alpha.*` builds and `0.5.0` are deliberately excluded until checked against them.
 
 ## License
 
